@@ -19,8 +19,12 @@ Requires PHP 8.1 or later with `ext-curl` and `ext-json`.
 use Rakomi\Discovery;
 use Rakomi\DiscoveryException;
 
+// The issuer of the environment whose tokens you accept: the exact `iss` its
+// tokens carry.
+$issuer = 'https://api.rakomi.com/t/tn_…';
+
 try {
-    $config = Discovery::discover('https://api.rakomi.com');
+    $config = Discovery::discover($issuer);
 } catch (DiscoveryException $e) {
     // The issuer could not be reached or returned an untrustworthy document.
 }
@@ -28,6 +32,9 @@ try {
 $config['token_endpoint'];
 $config['jwks']['keys']; // JSON Web Key Set
 ```
+
+There is no default issuer. `https://api.rakomi.com` on its own is the issuer of
+the Rakomi platform, not of your tenant, and its keys never verify your tokens.
 
 `Discovery::discover()`:
 
