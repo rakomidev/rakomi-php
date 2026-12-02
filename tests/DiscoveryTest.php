@@ -12,12 +12,18 @@ final class DiscoveryTest extends TestCase
 {
     private const ISSUER = 'https://issuer.example';
 
-    /** @param array<string, string> $responses */
+    private const AS_URL = self::ISSUER . Discovery::AUTHORIZATION_SERVER_WELL_KNOWN_PATH;
+
+    /** @param array<string, string|DiscoveryException> $responses */
     private static function fetcher(array $responses, array &$calls = []): callable
     {
         return static function (string $url) use ($responses, &$calls): string {
             $calls[] = $url;
-            return $responses[$url] ?? throw new DiscoveryException('unexpected url');
+            $response = $responses[$url] ?? new DiscoveryException('Unexpected HTTP status 404.', 404);
+            if ($response instanceof DiscoveryException) {
+                throw $response;
+            }
+            return $response;
         };
     }
 
@@ -56,9 +62,93 @@ final class DiscoveryTest extends TestCase
         self::assertSame(self::ISSUER, $result['issuer']);
         self::assertSame('k1', $result['jwks']['keys'][0]['kid']);
         self::assertSame([
+            self::AS_URL,
             self::ISSUER . Discovery::WELL_KNOWN_PATH,
             self::ISSUER . '/jwks.json',
         ], $calls);
+    }
+
+    public function testDiscoveryUrlsInsertAndAppendTheWellKnownSegment(): void
+    {
+        self::assertSame([
+            'https://issuer.example/.well-known/oauth-authorization-server/t/tn_x',
+            'https://issuer.example/t/tn_x/.well-known/openid-configuration',
+        ], Discovery::discoveryUrls('https://issuer.example/t/tn_x'));
+        self::assertSame([
+            'https://issuer.example/.well-known/oauth-authorization-server/t/tn_x',
+            'https://issuer.example/t/tn_x/.well-known/openid-configuration',
+        ], Discovery::discoveryUrls('https://issuer.example/t/tn_x/'));
+        self::assertSame([
+            'https://issuer.example:8443/.well-known/oauth-authorization-server',
+            'https://issuer.example:8443/.well-known/openid-configuration',
+        ], Discovery::discoveryUrls('https://issuer.example:8443'));
+    }
+
+    public function testAuthorizationServerMetadataIsUsedFirst(): void
+    {
+        $calls = [];
+        $issuer = self::ISSUER . '/t/tn_x';
+        $result = Discovery::discover($issuer, self::fetcher([
+            self::AS_URL . '/t/tn_x' => json_encode(self::metadata(['issuer' => $issuer]), JSON_THROW_ON_ERROR),
+            self::ISSUER . '/jwks.json' => self::jwks(),
+        ], $calls));
+
+        self::assertSame($issuer, $result['issuer']);
+        self::assertSame([self::AS_URL . '/t/tn_x', self::ISSUER . '/jwks.json'], $calls);
+    }
+
+    public function testFallsBackToOpenIdConfigurationAfterAFailure(): void
+    {
+        $calls = [];
+        $result = Discovery::discover(self::ISSUER, self::fetcher([
+            self::AS_URL => new DiscoveryException('Unexpected HTTP status 500.', 500),
+            self::ISSUER . Discovery::WELL_KNOWN_PATH => json_encode(self::metadata(), JSON_THROW_ON_ERROR),
+            self::ISSUER . '/jwks.json' => self::jwks(),
+        ], $calls));
+
+        self::assertSame(self::ISSUER, $result['issuer']);
+        self::assertSame(self::ISSUER . Discovery::WELL_KNOWN_PATH, $calls[1]);
+    }
+
+    public function testAuthorizationServerMetadataOfAnotherIssuerStopsDiscovery(): void
+    {
+        $calls = [];
+        try {
+            Discovery::discover(self::ISSUER, self::fetcher([
+                self::AS_URL => json_encode(self::metadata(['issuer' => 'https://other.example']), JSON_THROW_ON_ERROR),
+                self::ISSUER . Discovery::WELL_KNOWN_PATH => json_encode(self::metadata(), JSON_THROW_ON_ERROR),
+                self::ISSUER . '/jwks.json' => self::jwks(),
+            ], $calls));
+            self::fail('A document of another issuer was accepted.');
+        } catch (DiscoveryException $e) {
+            self::assertStringContainsString('issuer does not match', $e->getMessage());
+        }
+        self::assertSame([self::AS_URL], $calls);
+    }
+
+    public function testAuthorizationServerMetadataIssuerIsComparedExactly(): void
+    {
+        $this->expectException(DiscoveryException::class);
+        $this->expectExceptionMessage('issuer does not match');
+        Discovery::discover(self::ISSUER, self::fetcher([
+            self::AS_URL => json_encode(self::metadata(['issuer' => self::ISSUER . '/']), JSON_THROW_ON_ERROR),
+        ]));
+    }
+
+    public function testNoDocumentFound(): void
+    {
+        $this->expectException(DiscoveryException::class);
+        $this->expectExceptionMessage('No discovery document');
+        Discovery::discover(self::ISSUER, self::fetcher([]));
+    }
+
+    public function testReportsTheLastFailureOtherThanNotFound(): void
+    {
+        $this->expectException(DiscoveryException::class);
+        $this->expectExceptionMessage('status 503');
+        Discovery::discover(self::ISSUER, self::fetcher([
+            self::AS_URL => new DiscoveryException('Unexpected HTTP status 503.', 503),
+        ]));
     }
 
     public function testRejectsNonHttpsIssuer(): void
@@ -105,7 +195,7 @@ final class DiscoveryTest extends TestCase
         ], $calls));
 
         self::assertSame($issuer, $result['issuer']);
-        self::assertSame(self::ISSUER . '/t/tenant' . Discovery::WELL_KNOWN_PATH, $calls[0]);
+        self::assertSame(self::ISSUER . '/t/tenant' . Discovery::WELL_KNOWN_PATH, $calls[1]);
     }
 
     /** @return iterable<string, array{string}> */

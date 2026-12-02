@@ -5,15 +5,25 @@ declare(strict_types=1);
 namespace Rakomi;
 
 /**
- * OpenID Connect discovery for a Rakomi issuer.
+ * Authorization server metadata discovery for a Rakomi issuer.
  *
- * Fetches `{issuer}/.well-known/openid-configuration` and the document's `jwks_uri`
- * over HTTPS only, checks that the document names the issuer that was asked for,
- * and returns the metadata with the key set under `jwks`.
+ * Fetches the issuer's metadata from the first of these that exists:
+ *
+ * 1. OAuth 2.0 Authorization Server Metadata (RFC 8414 section 3.1), with the
+ *    well-known segment inserted between the host and the issuer's path:
+ *    `https://host/.well-known/oauth-authorization-server/t/x` for `https://host/t/x`;
+ * 2. OpenID Connect Discovery 1.0 section 4, with the well-known segment appended:
+ *    `https://host/t/x/.well-known/openid-configuration`.
+ *
+ * A document that cannot be fetched or read moves on to the next form; a document
+ * that is read is used only if it names exactly the issuer that was asked for, and
+ * otherwise discovery stops. Then the document's `jwks_uri` is fetched. Everything
+ * goes over HTTPS only. Returns the metadata with the key set under `jwks`.
  */
 final class Discovery
 {
     public const WELL_KNOWN_PATH = '/.well-known/openid-configuration';
+    public const AUTHORIZATION_SERVER_WELL_KNOWN_PATH = '/.well-known/oauth-authorization-server';
     public const TIMEOUT_SECONDS = 5;
     public const MAX_BODY_BYTES = 1048576;
 
@@ -23,7 +33,8 @@ final class Discovery
     /**
      * @param string $issuer Issuer identifier, an https URL without query or fragment.
      * @param (callable(string): string)|null $fetcher Returns the body of an https GET
-     *        or throws DiscoveryException. Defaults to a cURL fetcher without redirects.
+     *        or throws DiscoveryException, with code 404 when the document does not exist.
+     *        Defaults to a cURL fetcher without redirects.
      * @return array<string, mixed> Discovery metadata plus the key set under `jwks`.
      * @throws DiscoveryException
      */
@@ -32,7 +43,21 @@ final class Discovery
         self::validateIssuer($issuer);
         $fetcher ??= [self::class, 'fetch'];
 
-        $metadata = self::decode(self::get($fetcher, rtrim($issuer, '/') . self::WELL_KNOWN_PATH), 'discovery document');
+        $metadata = null;
+        $lastError = null;
+        foreach (self::discoveryUrls($issuer) as $url) {
+            try {
+                $metadata = self::decode(self::get($fetcher, $url), 'discovery document');
+                break;
+            } catch (DiscoveryException $e) {
+                if ($e->getCode() !== 404) {
+                    $lastError = $e;
+                }
+            }
+        }
+        if ($metadata === null) {
+            throw $lastError ?? new DiscoveryException('No discovery document was found for the issuer.');
+        }
 
         foreach (self::REQUIRED_FIELDS as $field) {
             if (!isset($metadata[$field]) || !is_string($metadata[$field]) || $metadata[$field] === '') {
@@ -55,6 +80,23 @@ final class Discovery
 
         $metadata['jwks'] = $jwks;
         return $metadata;
+    }
+
+    /**
+     * The discovery document URLs of an issuer, in the order they are tried.
+     *
+     * @return list<string>
+     */
+    public static function discoveryUrls(string $issuer): array
+    {
+        self::validateIssuer($issuer);
+        $base = rtrim($issuer, '/');
+        $path = rtrim((string) (parse_url($issuer, PHP_URL_PATH) ?? ''), '/');
+        $origin = substr($base, 0, strlen($base) - strlen($path));
+        return [
+            $origin . self::AUTHORIZATION_SERVER_WELL_KNOWN_PATH . $path,
+            $base . self::WELL_KNOWN_PATH,
+        ];
     }
 
     /** @internal Default fetcher: HTTPS GET without redirects, bounded time and size. */
@@ -85,7 +127,7 @@ final class Discovery
             throw new DiscoveryException('Request failed.');
         }
         if ($status !== 200) {
-            throw new DiscoveryException("Unexpected HTTP status $status.");
+            throw new DiscoveryException("Unexpected HTTP status $status.", $status);
         }
         return $body;
     }
