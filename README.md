@@ -39,7 +39,8 @@ the Rakomi platform, not of your tenant, and its keys never verify your tokens.
 `Discovery::discover()`:
 
 - accepts https issuers only and never follows redirects;
-- requires the returned `issuer` to equal the one you asked for;
+- requires the returned `issuer` to equal the one you asked for, character for
+  character: `https://host/t/x` and `https://host/t/x/` are different issuers;
 - requires `issuer`, `jwks_uri` and `token_endpoint`, and https URLs for endpoints;
 - applies a 5 second timeout and a 1 MiB size limit per request.
 

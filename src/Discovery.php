@@ -29,10 +29,10 @@ final class Discovery
      */
     public static function discover(string $issuer, ?callable $fetcher = null): array
     {
-        $issuer = self::normalizeIssuer($issuer);
+        self::validateIssuer($issuer);
         $fetcher ??= [self::class, 'fetch'];
 
-        $metadata = self::decode(self::get($fetcher, $issuer . self::WELL_KNOWN_PATH), 'discovery document');
+        $metadata = self::decode(self::get($fetcher, rtrim($issuer, '/') . self::WELL_KNOWN_PATH), 'discovery document');
 
         foreach (self::REQUIRED_FIELDS as $field) {
             if (!isset($metadata[$field]) || !is_string($metadata[$field]) || $metadata[$field] === '') {
@@ -90,15 +90,17 @@ final class Discovery
         return $body;
     }
 
-    private static function normalizeIssuer(string $issuer): string
+    /**
+     * The issuer is used exactly as given: `https://host/t/x` and `https://host/t/x/`
+     * are different issuers (OpenID Connect Discovery 1.0 section 4.3, RFC 8414 section 3.3).
+     */
+    private static function validateIssuer(string $issuer): void
     {
-        $issuer = rtrim($issuer, '/');
         self::assertHttps($issuer, 'issuer');
         $parts = parse_url($issuer);
         if ($parts === false || isset($parts['query']) || isset($parts['fragment'])) {
             throw new DiscoveryException('Issuer must not contain a query or fragment.');
         }
-        return $issuer;
     }
 
     private static function assertHttps(mixed $url, string $name): void

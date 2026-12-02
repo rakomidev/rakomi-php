@@ -48,7 +48,7 @@ final class DiscoveryTest extends TestCase
     public function testReturnsMetadataWithKeySet(): void
     {
         $calls = [];
-        $result = Discovery::discover(self::ISSUER . '/', self::fetcher([
+        $result = Discovery::discover(self::ISSUER, self::fetcher([
             self::ISSUER . Discovery::WELL_KNOWN_PATH => json_encode(self::metadata(), JSON_THROW_ON_ERROR),
             self::ISSUER . '/jwks.json' => self::jwks(),
         ], $calls));
@@ -78,6 +78,34 @@ final class DiscoveryTest extends TestCase
         $this->expectException(DiscoveryException::class);
         $this->expectExceptionMessage('issuer does not match');
         self::discoverWith(self::metadata(['issuer' => 'https://other.example']));
+    }
+
+    public function testIssuerWithTrailingSlashDoesNotMatchIssuerWithout(): void
+    {
+        $this->expectException(DiscoveryException::class);
+        $this->expectExceptionMessage('issuer does not match');
+        self::discoverWith(self::metadata(), null, self::ISSUER . '/');
+    }
+
+    public function testIssuerWithoutTrailingSlashDoesNotMatchIssuerWith(): void
+    {
+        $this->expectException(DiscoveryException::class);
+        $this->expectExceptionMessage('issuer does not match');
+        self::discoverWith(self::metadata(['issuer' => self::ISSUER . '/']));
+    }
+
+    public function testIssuerWithTrailingSlashMatchesTheSameIssuer(): void
+    {
+        $calls = [];
+        $issuer = self::ISSUER . '/t/tenant/';
+        $result = Discovery::discover($issuer, self::fetcher([
+            self::ISSUER . '/t/tenant' . Discovery::WELL_KNOWN_PATH
+                => json_encode(self::metadata(['issuer' => $issuer]), JSON_THROW_ON_ERROR),
+            self::ISSUER . '/jwks.json' => self::jwks(),
+        ], $calls));
+
+        self::assertSame($issuer, $result['issuer']);
+        self::assertSame(self::ISSUER . '/t/tenant' . Discovery::WELL_KNOWN_PATH, $calls[0]);
     }
 
     /** @return iterable<string, array{string}> */
