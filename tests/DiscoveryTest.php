@@ -144,6 +144,7 @@ final class DiscoveryTest extends TestCase
         yield 'string root' => ['"issuer"'];
         yield 'null root' => ['null'];
         yield 'too deep' => [str_repeat('[', 40) . str_repeat(']', 40)];
+        yield 'array with an unpaired surrogate' => ['["\\ud800"]'];
         yield 'unparseable object' => ['{"issuer":'];
         yield 'too large' => [str_repeat(' ', Discovery::MAX_BODY_BYTES + 1)];
     }
@@ -182,6 +183,52 @@ final class DiscoveryTest extends TestCase
         yield 'object nested too deeply' => ['{"a":' . str_repeat('[', 40) . str_repeat(']', 40) . '}'];
         yield 'deep object with leading whitespace' => [" \n" . str_repeat('{"a":', 40) . '1' . str_repeat('}', 40)];
         yield 'member name with NUL' => ['{"\\u0000x":1,"issuer":"' . self::ISSUER . '"}'];
+        yield 'deep and malformed object' => ['{"a":' . str_repeat('[', 40)];
+        yield 'malformed, then deep object' => ['{"a": ,' . str_repeat('[', 40)];
+        $metadata = substr(self::json(self::asMetadata()), 1);
+        foreach (['\\ud800', '\\udc00', '\\ud800A', '\\udbff\\\\udc00'] as $escape) {
+            yield "unpaired surrogate $escape in a value" => ['{"x":"' . $escape . '",' . $metadata];
+            yield "unpaired surrogate $escape in a name" => ['{"' . $escape . '":1,' . $metadata];
+            yield "unpaired surrogate $escape in a malformed object" => ['{"x": ,"' . $escape . '"'];
+        }
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function stringsThatAreNotUnpairedSurrogates(): iterable
+    {
+        yield 'a surrogate pair' => ['\\ud83d\\ude00'];
+        yield 'an escaped backslash' => ['\\\\ud800'];
+        yield 'brackets' => [str_repeat('[{', 100)];
+    }
+
+    /** @dataProvider stringsThatAreNotUnpairedSurrogates */
+    public function testAnObjectWithoutAnUnpairedSurrogateIsRead(string $value): void
+    {
+        $calls = [];
+        $result = Discovery::discover(self::ISSUER, self::fetcher([
+            self::AS_URL => '{"x":"' . $value . '",' . substr(self::json(self::asMetadata()), 1),
+            self::JWKS_URL => self::jwks(),
+        ], $calls));
+        self::assertSame(self::ISSUER, $result['issuer']);
+        self::assertSame([self::AS_URL, self::JWKS_URL], $calls);
+    }
+
+    public function testAnObjectAtTheDepthLimitIsRead(): void
+    {
+        $e = self::refused([self::AS_URL => '{"a":' . str_repeat('[', 31) . str_repeat(']', 31) . '}']);
+        self::assertStringContainsString('missing "issuer"', $e->getMessage());
+    }
+
+    public function testAnObjectThatIsNotUtf8FallsThrough(): void
+    {
+        $calls = [];
+        $result = Discovery::discover(self::ISSUER, self::fetcher([
+            self::AS_URL => "{\"x\":\"\xFF\"," . substr(self::json(self::asMetadata()), 1),
+            self::OIDC_URL => self::json(self::metadata()),
+            self::JWKS_URL => self::jwks(),
+        ], $calls));
+        self::assertSame(self::ISSUER, $result['issuer']);
+        self::assertSame([self::AS_URL, self::OIDC_URL, self::JWKS_URL], $calls);
     }
 
     /**

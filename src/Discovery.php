@@ -40,6 +40,9 @@ final class Discovery
     /** Longest issuer, URL or field name shown in an error message, in characters. */
     private const DISPLAY_LIMIT = 80;
 
+    /** Deepest nesting of arrays and objects a document may have. */
+    private const MAX_DEPTH = 32;
+
     private const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
 
     /** Fields every discovery document must carry. */
@@ -340,24 +343,30 @@ final class Discovery
     }
 
     /**
-     * A body whose JSON root is an object is read. When the parser refuses such a body only
-     * for its nesting depth or for a member name PHP objects cannot hold (one starting with
-     * NUL), the object was still received: that is a DiscoveryException, which stops discovery.
+     * A body whose JSON root is an object is read. A body that starts as an object but that the
+     * parser refuses for its nesting depth, for a `\u` escape of an unpaired UTF-16 surrogate,
+     * or for a member name PHP objects cannot hold (one starting with NUL) was still received as
+     * an object: that is a DiscoveryException, which stops discovery. Depth and surrogates are
+     * found before parsing, so the rest of the body may be malformed. A body that is not valid
+     * UTF-8 is unreadable.
      *
      * @throws UnreadableDocument when the body is not JSON or its root is not an object
      */
     private static function decodeObject(string $body, string $what): \stdClass
     {
+        $object = str_starts_with(ltrim($body, " \t\n\r"), '{');
+        $refusal = self::refusal($body);
+        if ($refusal !== null) {
+            if ($object) {
+                throw new DiscoveryException("The $what is a JSON object $refusal.");
+            }
+            throw new UnreadableDocument("The $what is not valid JSON.");
+        }
         try {
-            $data = json_decode($body, false, 32, JSON_THROW_ON_ERROR);
+            $data = json_decode($body, false, self::MAX_DEPTH + 1, JSON_THROW_ON_ERROR);
         } catch (\JsonException $e) {
-            if (str_starts_with(ltrim($body, " \t\n\r"), '{')) {
-                if ($e->getCode() === JSON_ERROR_DEPTH) {
-                    throw new DiscoveryException("The $what is nested too deeply.");
-                }
-                if ($e->getCode() === JSON_ERROR_INVALID_PROPERTY_NAME) {
-                    throw new DiscoveryException("The $what has a member name starting with NUL.");
-                }
+            if ($object && $e->getCode() === JSON_ERROR_INVALID_PROPERTY_NAME) {
+                throw new DiscoveryException("The $what has a member name starting with NUL.");
             }
             throw new UnreadableDocument("The $what is not valid JSON.");
         }
@@ -365,6 +374,54 @@ final class Discovery
             throw new UnreadableDocument("The $what is not a JSON object.");
         }
         return $data;
+    }
+
+    /**
+     * Why the parser would refuse a body although it may start as an object, or null: it opens
+     * more than MAX_DEPTH arrays and objects inside one another (brackets outside strings), or a
+     * string holds a `\u` escape of a UTF-16 surrogate that is not half of a pair.
+     */
+    private static function refusal(string $body): ?string
+    {
+        $unit = static fn (int $at): ?int => preg_match('/\G[0-9A-Fa-f]{4}/', $body, $m, 0, $at) === 1
+            ? (int) hexdec($m[0])
+            : null;
+        $high = static fn (?int $u): bool => $u !== null && $u >= 0xD800 && $u <= 0xDBFF;
+        $low = static fn (?int $u): bool => $u !== null && $u >= 0xDC00 && $u <= 0xDFFF;
+        $length = strlen($body);
+        $depth = 0;
+        $inString = false;
+        for ($i = 0; $i < $length; $i++) {
+            $c = $body[$i];
+            if (!$inString) {
+                if ($c === '"') {
+                    $inString = true;
+                } elseif ($c === '{' || $c === '[') {
+                    if (++$depth > self::MAX_DEPTH) {
+                        return 'nested too deeply';
+                    }
+                } elseif ($c === '}' || $c === ']') {
+                    $depth = max(0, $depth - 1);
+                }
+                continue;
+            }
+            if ($c === '"') {
+                $inString = false;
+            } elseif ($c === '\\' && ($body[$i + 1] ?? '') === 'u' && ($first = $unit($i + 2)) !== null) {
+                $i += 5;
+                if ($high($first)) {
+                    if (substr($body, $i + 1, 2) !== '\\u' || !$low($unit($i + 3))) {
+                        return 'holding an unpaired surrogate escape';
+                    }
+                    $i += 6;
+                } elseif ($low($first)) {
+                    return 'holding an unpaired surrogate escape';
+                }
+            } elseif ($c === '\\') {
+                $i++;
+            }
+        }
+        return null;
     }
 
     /** @return array<string, mixed> */
