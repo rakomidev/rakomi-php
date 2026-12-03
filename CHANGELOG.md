@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.4
+
+Security: an exception from your own fetcher never reaches the discovery error.
+
+- Whatever the fetcher passed to `Discovery::discover()` throws, for a discovery URL or for the `jwks_uri`, the
+  `DiscoveryException` raised names only the exception's class (or the HTTP status, for a `DiscoveryException`
+  with a code from 100 to 599) and does not keep it as the previous exception. Before, the message of a
+  `DiscoveryException` from the fetcher was shown as it was and kept as the previous exception, so a URL or host
+  it quoted reached the error, and any other exception left `discover()` as it was.
+- Any `Exception` from the fetcher is a failed request: discovery moves on to the next URL, as for a
+  `DiscoveryException`.
+- The failure that ends discovery never carries a previous exception, also with the built-in fetcher.
+
 ## 0.2.3
 
 Security hardening of discovery: the same order of checks and the same escaping in every Rakomi SDK.
