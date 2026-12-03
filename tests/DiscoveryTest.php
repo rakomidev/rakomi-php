@@ -429,6 +429,41 @@ final class DiscoveryTest extends TestCase
         self::assertStringContainsString('"https://other.example/' . str_repeat('a', 58) . '…"', $e->getMessage());
     }
 
+    public function testDiscoveryExceptionIsFinal(): void
+    {
+        self::assertTrue((new \ReflectionClass(DiscoveryException::class))->isFinal());
+    }
+
+    /** @return iterable<string, array{array<string, string|DiscoveryException>, string}> */
+    public static function failuresThatEndDiscovery(): iterable
+    {
+        $metadata = self::json(self::metadata());
+        yield 'both documents unparseable' => [[self::AS_URL => '<html>', self::OIDC_URL => 'not json'], 'not valid JSON'];
+        yield 'last failure other than not found' => [
+            [self::AS_URL => new DiscoveryException('Unexpected HTTP status 503.', 503)],
+            'status 503',
+        ];
+        yield 'key set request failed' => [
+            [self::OIDC_URL => $metadata, self::JWKS_URL => new DiscoveryException('Request failed.')],
+            'Request failed.',
+        ];
+        yield 'key set not JSON' => [[self::OIDC_URL => $metadata, self::JWKS_URL => '<html>'], 'key set is not valid JSON'];
+        yield 'key set not an object' => [[self::OIDC_URL => $metadata, self::JWKS_URL => '[]'], 'key set is not a JSON object'];
+    }
+
+    /**
+     * The internal UnreadableDocument never leaves discovery: the caller gets a DiscoveryException.
+     *
+     * @dataProvider failuresThatEndDiscovery
+     * @param array<string, string|DiscoveryException> $responses
+     */
+    public function testTheFailureThatEndsDiscoveryIsADiscoveryException(array $responses, string $message): void
+    {
+        $e = self::refused($responses);
+        self::assertSame(DiscoveryException::class, get_class($e));
+        self::assertStringContainsString($message, $e->getMessage());
+    }
+
     public function testNoDocumentFound(): void
     {
         $calls = [];

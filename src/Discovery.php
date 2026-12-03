@@ -101,7 +101,7 @@ final class Discovery
             } catch (UnreadableDocument $e) {
                 self::assertBeforeDeadline($deadline, $timeout);
                 if ($e->getCode() !== 404) {
-                    $lastError = $e;
+                    $lastError = $e->asDiscoveryException();
                 }
                 continue;
             }
@@ -113,7 +113,11 @@ final class Discovery
             throw $lastError ?? new DiscoveryException('No discovery document was found for the issuer.');
         }
 
-        $jwks = self::decodeObject(self::get($fetcher, $metadata->jwks_uri, $deadline, $timeout), 'key set');
+        try {
+            $jwks = self::decodeObject(self::get($fetcher, $metadata->jwks_uri, $deadline, $timeout), 'key set');
+        } catch (UnreadableDocument $e) {
+            throw $e->asDiscoveryException();
+        }
         if (
             !isset($jwks->keys)
             || !is_array($jwks->keys)
