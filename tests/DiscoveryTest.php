@@ -553,6 +553,49 @@ final class DiscoveryTest extends TestCase
         self::assertStringContainsString($message, $e->getMessage());
     }
 
+    public function testANotFoundKeySetStopsDiscovery(): void
+    {
+        $calls = [];
+        $e = self::refused([self::OIDC_URL => self::json(self::metadata())], $calls);
+        self::assertSame('Unexpected HTTP status 404.', $e->getMessage());
+        self::assertSame(404, $e->getCode());
+        self::assertSame([self::AS_URL, self::OIDC_URL, self::JWKS_URL], $calls);
+    }
+
+    /** @return iterable<string, array{int}> */
+    public static function codesOutsideHttp(): iterable
+    {
+        yield 'two digits' => [99];
+        yield 'four digits' => [1000];
+    }
+
+    /**
+     * A code outside 100-999 on a DiscoveryException from the caller's fetcher is no HTTP status:
+     * the error names the class and the code is not kept, and the request falls through.
+     *
+     * @dataProvider codesOutsideHttp
+     */
+    public function testACallerFetcherCodeOutsideHttpIsNoStatus(int $code): void
+    {
+        $calls = [];
+        $failure = new DiscoveryException("Unexpected HTTP status $code.", $code);
+        $e = self::refused([self::AS_URL => $failure, self::OIDC_URL => $failure], $calls);
+        self::assertSame('Request failed: the fetcher threw Rakomi\\DiscoveryException.', $e->getMessage());
+        self::assertSame(0, $e->getCode());
+        self::assertSame([self::AS_URL, self::OIDC_URL], $calls);
+    }
+
+    /** A three-digit code above 599 from the caller's fetcher is still a status, shown and kept. */
+    public function testACallerFetcherCodeUpTo999IsAStatus(): void
+    {
+        $calls = [];
+        $failure = new DiscoveryException('GET https://issuer.example answered 600', 600);
+        $e = self::refused([self::AS_URL => $failure, self::OIDC_URL => $failure], $calls);
+        self::assertSame('Unexpected HTTP status 600.', $e->getMessage());
+        self::assertSame(600, $e->getCode());
+        self::assertSame([self::AS_URL, self::OIDC_URL], $calls);
+    }
+
     public function testNoDocumentFound(): void
     {
         $calls = [];

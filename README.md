@@ -69,7 +69,7 @@ the URL and returns the body of a response with status 200, or throws
 follow redirects. Discovery checks its deadline before and after each call.
 Whatever it throws (any `Throwable`, an `Error` included) is a failed request: the `DiscoveryException`
 raised names only the exception's class (or the HTTP status, for a
-`DiscoveryException` with a code from 100 to 599), never its message, and does not
+`DiscoveryException` with a code from 100 to 999), never its message, and does not
 keep it as the previous exception, so no URL or host it quotes is shown.
 
 ## Development

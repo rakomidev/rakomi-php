@@ -372,8 +372,11 @@ final class Discovery
         try {
             $body = $fetcher($url);
         } catch (DiscoveryException $e) {
-            $code = $e->getCode();
-            throw new UnreadableDocument($ownFetcher ? $e->getMessage() : self::fetcherFailure($e), $code);
+            if ($ownFetcher) {
+                throw new UnreadableDocument($e->getMessage(), $e->getCode());
+            }
+            // Only a three-digit status (100-999) is kept as the code, as only that is shown in the message.
+            throw new UnreadableDocument(self::fetcherFailure($e), self::httpStatus($e) ?? 0);
         } catch (\Throwable $e) {
             // \Error too (a TypeError from the fetcher's own code): its message may quote the URL as well.
             throw new UnreadableDocument(self::fetcherFailure($e));
@@ -390,13 +393,21 @@ final class Discovery
 
     private static function fetcherFailure(\Throwable $e): string
     {
-        $code = $e->getCode();
-        if ($e instanceof DiscoveryException && is_int($code) && $code >= 100 && $code <= 599) {
-            return "Unexpected HTTP status $code.";
+        $status = self::httpStatus($e);
+        if ($status !== null) {
+            return "Unexpected HTTP status $status.";
         }
         $class = new \ReflectionClass($e);
         return 'Request failed: the fetcher threw '
             . ($class->isAnonymous() ? 'an exception of an anonymous class' : $class->getName()) . '.';
+    }
+
+    /** The code of a DiscoveryException when it is a three-digit status (100-999, the bound every
+     * Rakomi SDK uses), else null. */
+    private static function httpStatus(\Throwable $e): ?int
+    {
+        $code = $e->getCode();
+        return $e instanceof DiscoveryException && is_int($code) && $code >= 100 && $code <= 999 ? $code : null;
     }
 
     private static function assertBeforeDeadline(float $deadline, float $timeout): void
