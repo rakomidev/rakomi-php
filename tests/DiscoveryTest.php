@@ -660,6 +660,115 @@ final class DiscoveryTest extends TestCase
         }
     }
 
+    /**
+     * Every string an exception's trace holds as a call argument, also inside arrays and objects
+     * (the caller's own closures, which hold what the caller gave them, are not looked into).
+     *
+     * @return list<string>
+     */
+    private static function traceStrings(\Throwable $e): array
+    {
+        $strings = [];
+        $walk = static function (mixed $value) use (&$walk, &$strings): void {
+            if (is_string($value)) {
+                $strings[] = $value;
+            } elseif (is_array($value) || ($value instanceof \stdClass)) {
+                foreach ((array) $value as $key => $item) {
+                    $strings[] = (string) $key;
+                    $walk($item);
+                }
+            }
+        };
+        foreach ($e->getTrace() as $frame) {
+            $walk($frame['args'] ?? []);
+        }
+        $strings[] = $e->getTraceAsString();
+        return $strings;
+    }
+
+    /** @return iterable<string, array{string, \Closure(string): string, float}> */
+    public static function failuresWithASecretUrl(): iterable
+    {
+        $metadata = static fn (string $jwksUri): string => self::json(self::metadata(['jwks_uri' => $jwksUri]));
+        yield 'caller fetcher failing on the jwks_uri' => [self::ISSUER, static function (string $url) use ($metadata): string {
+            return $url === self::OIDC_URL
+                ? $metadata('https://keys-secret-host.example/jwks.json')
+                : throw new \RuntimeException('failed');
+        }, 10.0];
+        yield 'a jwks_uri with user information in the document' => [self::ISSUER, static function (string $url) use ($metadata): string {
+            return $url === self::OIDC_URL
+                ? $metadata('https://user:pass@keys-secret-host.example/jwks.json')
+                : throw new DiscoveryException('nf', 404);
+        }, 10.0];
+        yield 'an http jwks_uri in the document' => [self::ISSUER, static function (string $url) use ($metadata): string {
+            return $url === self::OIDC_URL
+                ? $metadata('http://keys-secret-host.example/jwks.json')
+                : throw new DiscoveryException('nf', 404);
+        }, 10.0];
+        yield 'a key set that is not an object' => [self::ISSUER, static function (string $url) use ($metadata): string {
+            return $url === self::OIDC_URL ? $metadata('https://keys-secret-host.example/jwks.json') : '[]';
+        }, 10.0];
+        yield 'deadline on a discovery URL' => ['https://keys-secret-host.example', static function (string $url): string {
+            usleep(60_000);
+            throw new DiscoveryException('nf', 404);
+        }, 0.05];
+        yield 'both discovery URLs failing' => ['https://keys-secret-host.example', static function (string $url): string {
+            throw new DiscoveryException('Unexpected HTTP status 503.', 503);
+        }, 10.0];
+    }
+
+    /**
+     * The URLs discovery requests or reads from a document never reach the trace of the error it
+     * raises as call arguments, even where PHP keeps arguments in traces.
+     *
+     * @dataProvider failuresWithASecretUrl
+     * @param \Closure(string): string $fetcher
+     */
+    public function testTheErrorTraceCarriesNoUrl(string $issuer, \Closure $fetcher, float $timeout): void
+    {
+        $ignoreArgs = ini_set('zend.exception_ignore_args', '0');
+        try {
+            Discovery::discover($issuer, $fetcher, $timeout);
+            self::fail('Discovery succeeded where it must fail.');
+        } catch (DiscoveryException $e) {
+            foreach (self::traceStrings($e) as $text) {
+                self::assertStringNotContainsString('keys-secret-host.example/', $text);
+                self::assertStringNotContainsString('.well-known', $text);
+            }
+        } finally {
+            ini_set('zend.exception_ignore_args', (string) $ignoreArgs);
+        }
+    }
+
+    /** The issuer given is kept out of the trace too (PHP 8.2 and later: #[\SensitiveParameter]). */
+    public function testTheErrorTraceCarriesNoIssuer(): void
+    {
+        if (PHP_VERSION_ID < 80200) {
+            self::markTestSkipped('#[\SensitiveParameter] needs PHP 8.2.');
+        }
+        $ignoreArgs = ini_set('zend.exception_ignore_args', '0');
+        try {
+            foreach (['https://user:secret@issuer-secret-host.example', 'http://issuer-secret-host.example'] as $issuer) {
+                foreach ([
+                    static fn () => Discovery::discover($issuer, self::fetcher([])),
+                    static fn () => Discovery::discoveryUrls($issuer),
+                    static fn () => Discovery::fetch($issuer),
+                ] as $call) {
+                    try {
+                        $call();
+                        self::fail('A bad issuer was accepted.');
+                    } catch (DiscoveryException $e) {
+                        foreach (self::traceStrings($e) as $text) {
+                            self::assertStringNotContainsString('issuer-secret-host', $text);
+                        }
+                    }
+                }
+            }
+        } finally {
+            ini_set('zend.exception_ignore_args', (string) $ignoreArgs);
+        }
+    }
+
     public function testACallerFetcherFailureFallsThroughToTheNextUrl(): void
     {
         $calls = [];

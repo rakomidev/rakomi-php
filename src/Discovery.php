@@ -87,7 +87,33 @@ final class Discovery
      * @return array<string, mixed> Discovery metadata plus the key set under `jwks`.
      * @throws DiscoveryException
      */
-    public static function discover(string $issuer, ?callable $fetcher = null, float $timeout = self::TIMEOUT_SECONDS): array
+    public static function discover(
+        #[\SensitiveParameter] string $issuer,
+        ?callable $fetcher = null,
+        float $timeout = self::TIMEOUT_SECONDS,
+    ): array {
+        try {
+            return self::run($issuer, $fetcher, $timeout);
+        } catch (DiscoveryException $e) {
+            throw self::rethrown($e);
+        }
+    }
+
+    /**
+     * A DiscoveryException raised where discovery is called: the trace of one raised deeper holds the
+     * arguments of the calls it went through, a requested URL or a value read from a document among them
+     * (where PHP keeps arguments in traces, zend.exception_ignore_args off).
+     */
+    private static function rethrown(DiscoveryException $e): DiscoveryException
+    {
+        return new DiscoveryException($e->getMessage(), $e->getCode());
+    }
+
+    /**
+     * @param callable(string): string|null $fetcher
+     * @return array<string, mixed>
+     */
+    private static function run(string $issuer, ?callable $fetcher, float $timeout): array
     {
         $loopback = self::validateIssuer($issuer);
         if (!($timeout > 0) || is_infinite($timeout)) {
@@ -142,9 +168,13 @@ final class Discovery
      * @return list<string>
      * @throws DiscoveryException
      */
-    public static function discoveryUrls(string $issuer): array
+    public static function discoveryUrls(#[\SensitiveParameter] string $issuer): array
     {
-        self::validateIssuer($issuer);
+        try {
+            self::validateIssuer($issuer);
+        } catch (DiscoveryException $e) {
+            throw self::rethrown($e);
+        }
         $start = strpos($issuer, '://') + 3;
         $originLength = $start + strcspn($issuer, '/', $start);
         $origin = substr($issuer, 0, $originLength);
@@ -159,8 +189,11 @@ final class Discovery
      * @internal Default fetcher: GET without redirects, bounded time and size.
      * Plain http only when $allowLoopbackHttp is set and the host is a loopback literal.
      */
-    public static function fetch(string $url, float $timeoutSeconds = self::TIMEOUT_SECONDS, bool $allowLoopbackHttp = false): string
-    {
+    public static function fetch(
+        #[\SensitiveParameter] string $url,
+        float $timeoutSeconds = self::TIMEOUT_SECONDS,
+        bool $allowLoopbackHttp = false,
+    ): string {
         $http = self::checkUrl($url, 'url', $allowLoopbackHttp)['scheme'] === 'http';
         $milliseconds = (int) ceil($timeoutSeconds * 1000);
         if ($milliseconds < 1) {
@@ -226,7 +259,7 @@ final class Discovery
      * are different issuers (OpenID Connect Discovery 1.0 section 4.3, RFC 8414 section 3.3).
      * Returns whether the issuer's host is a loopback literal.
      */
-    private static function validateIssuer(string $issuer): bool
+    private static function validateIssuer(#[\SensitiveParameter] string $issuer): bool
     {
         $parts = self::checkUrl($issuer, 'issuer', true);
         if (strpbrk($issuer, '?#') !== false) {
@@ -241,7 +274,7 @@ final class Discovery
      *
      * @return array{scheme: string, loopback: bool}
      */
-    private static function checkUrl(mixed $url, string $name, bool $allowLoopbackHttp): array
+    private static function checkUrl(#[\SensitiveParameter] mixed $url, string $name, bool $allowLoopbackHttp): array
     {
         $shown = self::display($name);
         $insecure = new DiscoveryException(
@@ -277,8 +310,12 @@ final class Discovery
         return ['scheme' => $scheme, 'loopback' => $loopback];
     }
 
-    private static function checkMetadata(\stdClass $document, string $issuer, bool $openIdConfiguration, bool $loopback): void
-    {
+    private static function checkMetadata(
+        #[\SensitiveParameter] \stdClass $document,
+        #[\SensitiveParameter] string $issuer,
+        bool $openIdConfiguration,
+        bool $loopback,
+    ): void {
         if (!property_exists($document, 'issuer')) {
             throw new DiscoveryException('Discovery document is missing ' . self::display('issuer') . '.');
         }
@@ -324,8 +361,13 @@ final class Discovery
      * @param callable(string): string $fetcher
      * @throws UnreadableDocument when the fetch failed (the deadline is a plain DiscoveryException)
      */
-    private static function get(callable $fetcher, bool $ownFetcher, string $url, float $deadline, float $timeout): string
-    {
+    private static function get(
+        callable $fetcher,
+        bool $ownFetcher,
+        #[\SensitiveParameter] string $url,
+        float $deadline,
+        float $timeout,
+    ): string {
         self::assertBeforeDeadline($deadline, $timeout);
         try {
             $body = $fetcher($url);
@@ -379,7 +421,7 @@ final class Discovery
      *
      * @throws UnreadableDocument when the body is not JSON or its root is not an object
      */
-    private static function decodeObject(string $body, string $what): \stdClass
+    private static function decodeObject(#[\SensitiveParameter] string $body, string $what): \stdClass
     {
         // Invalid UTF-8 is unreadable before anything else, so it falls through even when the
         // body starts as an object that the scan below would refuse.
