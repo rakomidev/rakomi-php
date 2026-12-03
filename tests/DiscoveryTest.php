@@ -185,6 +185,9 @@ final class DiscoveryTest extends TestCase
         yield 'deep object after every JSON whitespace' => [" \t\r\n" . str_repeat('{"a":', 40) . '1' . str_repeat('}', 40)];
         yield 'member name with NUL' => ['{"\\u0000x":1,"issuer":"' . self::ISSUER . '"}'];
         yield 'deep and malformed object' => ['{"a":' . str_repeat('[', 40)];
+        // The depth counter never goes below 0: closing brackets first cannot hide what follows.
+        yield 'closers, then too deep' => ['{' . str_repeat('}', 40) . str_repeat('[', 33)];
+        yield 'mixed closers, then too deep' => ['{' . str_repeat('}]', 40) . str_repeat('[{', 17)];
         yield 'malformed, then deep object' => ['{"a": ,' . str_repeat('[', 40)];
         $metadata = substr(self::json(self::asMetadata()), 1);
         foreach (['\\ud800', '\\udc00', '\\ud800A', '\\udbff\\\\udc00'] as $escape) {

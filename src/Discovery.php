@@ -410,6 +410,7 @@ final class Discovery
                         return 'nested too deeply';
                     }
                 } elseif ($c === '}' || $c === ']') {
+                    // Never below 0, so leading closing brackets cannot hide the depth of what follows.
                     $depth = max(0, $depth - 1);
                 }
                 continue;
