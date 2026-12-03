@@ -553,6 +553,49 @@ final class DiscoveryTest extends TestCase
         self::assertStringContainsString($message, $e->getMessage());
     }
 
+    public function testANotFoundKeySetStopsDiscovery(): void
+    {
+        $calls = [];
+        $e = self::refused([self::OIDC_URL => self::json(self::metadata())], $calls);
+        self::assertSame('Unexpected HTTP status 404.', $e->getMessage());
+        self::assertSame(404, $e->getCode());
+        self::assertSame([self::AS_URL, self::OIDC_URL, self::JWKS_URL], $calls);
+    }
+
+    /** @return iterable<string, array{int}> */
+    public static function codesOutsideHttp(): iterable
+    {
+        yield 'two digits' => [99];
+        yield 'four digits' => [1000];
+    }
+
+    /**
+     * A code outside 100-999 on a DiscoveryException from the caller's fetcher is no HTTP status:
+     * the error names the class and the code is not kept, and the request falls through.
+     *
+     * @dataProvider codesOutsideHttp
+     */
+    public function testACallerFetcherCodeOutsideHttpIsNoStatus(int $code): void
+    {
+        $calls = [];
+        $failure = new DiscoveryException("Unexpected HTTP status $code.", $code);
+        $e = self::refused([self::AS_URL => $failure, self::OIDC_URL => $failure], $calls);
+        self::assertSame('Request failed: the fetcher threw Rakomi\\DiscoveryException.', $e->getMessage());
+        self::assertSame(0, $e->getCode());
+        self::assertSame([self::AS_URL, self::OIDC_URL], $calls);
+    }
+
+    /** A three-digit code above 599 from the caller's fetcher is still a status, shown and kept. */
+    public function testACallerFetcherCodeUpTo999IsAStatus(): void
+    {
+        $calls = [];
+        $failure = new DiscoveryException('GET https://issuer.example answered 600', 600);
+        $e = self::refused([self::AS_URL => $failure, self::OIDC_URL => $failure], $calls);
+        self::assertSame('Unexpected HTTP status 600.', $e->getMessage());
+        self::assertSame(600, $e->getCode());
+        self::assertSame([self::AS_URL, self::OIDC_URL], $calls);
+    }
+
     public function testNoDocumentFound(): void
     {
         $calls = [];
@@ -570,10 +613,18 @@ final class DiscoveryTest extends TestCase
     /**
      * What a caller's fetcher throws can quote the URL, its authority or its host.
      *
-     * @return iterable<string, array{\Closure(string): \Exception, string}>
+     * @return iterable<string, array{\Closure(string): \Throwable, string}>
      */
     public static function callerFetcherFailures(): iterable
     {
+        yield 'TypeError quoting the URL' => [
+            static fn (string $url): \Throwable => new \TypeError("cannot fetch $url: argument must be of type array"),
+            'the fetcher threw TypeError',
+        ];
+        yield 'Error quoting the URL' => [
+            static fn (string $url): \Throwable => new \Error("call to undefined method on $url"),
+            'the fetcher threw Error',
+        ];
         yield 'DiscoveryException quoting the URL' => [
             static fn (string $url): \Exception => new DiscoveryException("GET $url failed", 0, new \RuntimeException($url)),
             'the fetcher threw Rakomi\\DiscoveryException',
@@ -605,7 +656,7 @@ final class DiscoveryTest extends TestCase
 
     /**
      * @dataProvider callerFetcherFailures
-     * @param \Closure(string): \Exception $failure
+     * @param \Closure(string): \Throwable $failure
      */
     public function testACallerFetcherFailureOnTheDiscoveryUrlsShowsNoUrl(\Closure $failure, string $message): void
     {
@@ -628,7 +679,7 @@ final class DiscoveryTest extends TestCase
 
     /**
      * @dataProvider callerFetcherFailures
-     * @param \Closure(string): \Exception $failure
+     * @param \Closure(string): \Throwable $failure
      */
     public function testACallerFetcherFailureOnTheJwksUriShowsNoUrl(\Closure $failure, string $message): void
     {
@@ -649,6 +700,171 @@ final class DiscoveryTest extends TestCase
             self::assertSame(DiscoveryException::class, get_class($e));
             self::assertStringContainsString($message, $e->getMessage());
             self::assertCarriesNoUrl($e, 'keys-secret-host');
+        }
+    }
+
+    /**
+     * Every string an exception's trace holds as a call argument, also inside arrays and objects
+     * (the caller's own closures, which hold what the caller gave them, are not looked into).
+     *
+     * @return list<string>
+     */
+    private static function traceStrings(\Throwable $e): array
+    {
+        $strings = [];
+        $seen = [];
+        $walk = static function (mixed $value) use (&$walk, &$strings, &$seen): void {
+            if (is_string($value)) {
+                $strings[] = $value;
+            } elseif ($value instanceof \Throwable) {
+                // An exception passed as an argument: its message, its own trace and its previous chain.
+                $id = spl_object_id($value);
+                if (isset($seen[$id])) {
+                    return;
+                }
+                $seen[$id] = true;
+                $strings[] = $value->getMessage();
+                $strings[] = $value->getTraceAsString();
+                foreach ($value->getTrace() as $frame) {
+                    $walk($frame['args'] ?? []);
+                }
+                $walk($value->getPrevious());
+            } elseif (is_array($value) || ($value instanceof \stdClass)) {
+                foreach ((array) $value as $key => $item) {
+                    $strings[] = (string) $key;
+                    $walk($item);
+                }
+            }
+        };
+        $walk($e);
+        return $strings;
+    }
+
+    /** @return iterable<string, array{string, \Closure(string): string, float}> */
+    public static function failuresWithASecretUrl(): iterable
+    {
+        $metadata = static fn (string $jwksUri): string => self::json(self::metadata(['jwks_uri' => $jwksUri]));
+        yield 'caller fetcher failing on the jwks_uri' => [self::ISSUER, static function (string $url) use ($metadata): string {
+            return $url === self::OIDC_URL
+                ? $metadata('https://keys-secret-host.example/jwks.json')
+                : throw new \RuntimeException('failed');
+        }, 10.0];
+        yield 'a jwks_uri with user information in the document' => [self::ISSUER, static function (string $url) use ($metadata): string {
+            return $url === self::OIDC_URL
+                ? $metadata('https://user:pass@keys-secret-host.example/jwks.json')
+                : throw new DiscoveryException('nf', 404);
+        }, 10.0];
+        yield 'an http jwks_uri in the document' => [self::ISSUER, static function (string $url) use ($metadata): string {
+            return $url === self::OIDC_URL
+                ? $metadata('http://keys-secret-host.example/jwks.json')
+                : throw new DiscoveryException('nf', 404);
+        }, 10.0];
+        yield 'a key set that is not an object' => [self::ISSUER, static function (string $url) use ($metadata): string {
+            return $url === self::OIDC_URL ? $metadata('https://keys-secret-host.example/jwks.json') : '[]';
+        }, 10.0];
+        yield 'deadline on a discovery URL' => ['https://keys-secret-host.example', static function (string $url): string {
+            usleep(60_000);
+            throw new DiscoveryException('nf', 404);
+        }, 0.05];
+        yield 'both discovery URLs failing' => ['https://keys-secret-host.example', static function (string $url): string {
+            throw new DiscoveryException('Unexpected HTTP status 503.', 503);
+        }, 10.0];
+    }
+
+    /**
+     * The URLs discovery requests or reads from a document never reach the trace of the error it
+     * raises as call arguments, even where PHP keeps arguments in traces.
+     *
+     * @dataProvider failuresWithASecretUrl
+     * @param \Closure(string): string $fetcher
+     */
+    public function testTheErrorTraceCarriesNoUrl(string $issuer, \Closure $fetcher, float $timeout): void
+    {
+        $ignoreArgs = ini_set('zend.exception_ignore_args', '0');
+        try {
+            Discovery::discover($issuer, $fetcher, $timeout);
+            self::fail('Discovery succeeded where it must fail.');
+        } catch (DiscoveryException $e) {
+            foreach (self::traceStrings($e) as $text) {
+                self::assertStringNotContainsString('keys-secret-host.example/', $text);
+                self::assertStringNotContainsString('.well-known', $text);
+            }
+        } finally {
+            ini_set('zend.exception_ignore_args', (string) $ignoreArgs);
+        }
+    }
+
+    /** The issuer given is kept out of the trace too (PHP 8.2 and later: #[\SensitiveParameter]). */
+    public function testTheErrorTraceCarriesNoIssuer(): void
+    {
+        if (PHP_VERSION_ID < 80200) {
+            self::markTestSkipped('#[\SensitiveParameter] needs PHP 8.2.');
+        }
+        $ignoreArgs = ini_set('zend.exception_ignore_args', '0');
+        try {
+            foreach (['https://user:secret@issuer-secret-host.example', 'http://issuer-secret-host.example'] as $issuer) {
+                foreach ([
+                    static fn () => Discovery::discover($issuer, self::fetcher([])),
+                    static fn () => Discovery::discoveryUrls($issuer),
+                    static fn () => Discovery::fetch($issuer),
+                ] as $call) {
+                    try {
+                        $call();
+                        self::fail('A bad issuer was accepted.');
+                    } catch (DiscoveryException $e) {
+                        foreach (self::traceStrings($e) as $text) {
+                            self::assertStringNotContainsString('issuer-secret-host', $text);
+                        }
+                    }
+                }
+            }
+        } finally {
+            ini_set('zend.exception_ignore_args', (string) $ignoreArgs);
+        }
+    }
+
+    /**
+     * A class declared at run time with the given short name, in this test's namespace (PHP names take any
+     * byte from 0x80 to 0xff, so a name can hold U+202E or bytes that are not UTF-8).
+     *
+     * @return class-string<\RuntimeException>
+     */
+    private static function exceptionClass(string $shortName): string
+    {
+        $class = __NAMESPACE__ . '\\' . $shortName;
+        if (!class_exists($class, false)) {
+            eval('namespace ' . __NAMESPACE__ . '; final class ' . $shortName . ' extends \\RuntimeException {}');
+        }
+        return $class;
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function exceptionClassNames(): iterable
+    {
+        yield 'bidirectional override and NEL' => ["Fetch\u{202E}Failed\u{0085}Error", 'Rakomi\\Tests\\Fetch\\u202eFailed\\u0085Error'];
+        yield 'longer than 80 characters' => [
+            'Fetch' . str_repeat('X', 100),
+            'Rakomi\\Tests\\Fetch' . str_repeat('X', 80 - strlen('Rakomi\\Tests\\Fetch')) . '…',
+        ];
+        yield 'not UTF-8' => ["Fetch\xffFailed", "Rakomi\\Tests\\Fetch\u{FFFD}Failed"];
+    }
+
+    /**
+     * The class name of what the caller's fetcher throws is cut to 80 characters and escaped like any
+     * shown value: no control, format or separator character, and valid UTF-8.
+     *
+     * @dataProvider exceptionClassNames
+     */
+    public function testTheFetcherExceptionClassNameIsCutAndEscaped(string $shortName, string $shown): void
+    {
+        $class = self::exceptionClass($shortName);
+        $fetcher = static fn (string $url): string => throw new $class('failed');
+        try {
+            Discovery::discover(self::ISSUER, $fetcher);
+            self::fail('Discovery succeeded where it must fail.');
+        } catch (DiscoveryException $e) {
+            self::assertSame("Request failed: the fetcher threw $shown.", $e->getMessage());
+            self::assertSame(1, preg_match('/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]*$/u', $e->getMessage()));
         }
     }
 
@@ -815,6 +1031,51 @@ final class DiscoveryTest extends TestCase
         $this->expectException(DiscoveryException::class);
         $this->expectExceptionMessage('did not finish within');
         Discovery::discover(self::ISSUER, $fetcher, 0.05);
+    }
+
+    /** @return iterable<string, array{string, \Closure(): string}> */
+    public static function answersAfterTheDeadline(): iterable
+    {
+        $status = static fn (): string => throw new DiscoveryException('Unexpected HTTP status 503.', 503);
+        $notFound = static fn (): string => throw new DiscoveryException('Unexpected HTTP status 404.', 404);
+        $failure = static fn (): string => throw new \RuntimeException('failed');
+        $large = static fn (): string => str_repeat(' ', Discovery::MAX_BODY_BYTES + 1);
+        foreach ([self::AS_URL => 'discovery URL', self::JWKS_URL => 'jwks_uri'] as $url => $name) {
+            yield "$name: status 503" => [$url, $status];
+            yield "$name: status 404" => [$url, $notFound];
+            yield "$name: caller exception" => [$url, $failure];
+            yield "$name: too large" => [$url, $large];
+            yield "$name: not JSON" => [$url, static fn (): string => '<html>'];
+            yield "$name: not an object" => [$url, static fn (): string => '[]'];
+            yield "$name: not UTF-8" => [$url, static fn (): string => "{\"a\":\"\xff\"}"];
+        }
+    }
+
+    /**
+     * A request that ends normally after the deadline (a status, a body that cannot be read) is the
+     * timeout, for a discovery URL as for the jwks_uri: never the next URL, never the request's own failure.
+     *
+     * @dataProvider answersAfterTheDeadline
+     * @param \Closure(): string $answer
+     */
+    public function testAnAnswerAfterTheDeadlineIsTheTimeout(string $slowUrl, \Closure $answer): void
+    {
+        $calls = [];
+        $fetcher = static function (string $url) use ($slowUrl, $answer, &$calls): string {
+            $calls[] = $url;
+            if ($url === $slowUrl) {
+                usleep(60_000);
+                return $answer();
+            }
+            return $url === self::OIDC_URL ? self::json(self::metadata()) : throw new DiscoveryException('nf', 404);
+        };
+        try {
+            Discovery::discover(self::ISSUER, $fetcher, 0.05);
+            self::fail('Discovery finished after its deadline.');
+        } catch (DiscoveryException $e) {
+            self::assertSame('Discovery did not finish within 0.05 seconds.', $e->getMessage());
+        }
+        self::assertSame($slowUrl === self::AS_URL ? [self::AS_URL] : [self::AS_URL, self::OIDC_URL, self::JWKS_URL], $calls);
     }
 
     public function testRefusesANonPositiveTimeout(): void

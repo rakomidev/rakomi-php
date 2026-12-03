@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.5
+
+Security: discovery errors carry no URL in their trace, and the deadline wins over a failed key set request.
+
+- An `Error` your fetcher throws (a `TypeError`, say) is a failed request like any exception: the
+  `DiscoveryException` raised names only its class and does not keep it as the previous exception. Before, it
+  left `discover()` as it was, with its message.
+- The `DiscoveryException` that `discover()` and `discoveryUrls()` raise is created where you called them from
+  the message and code alone, and no earlier exception is passed to a call on the way, so its trace holds no
+  requested URL, no URL read from a document and no document as a call argument, not even inside an exception
+  (where PHP keeps arguments in traces, `zend.exception_ignore_args` off). On PHP 8.2 and later, every
+  parameter that takes the issuer, a URL or a document is `#[\SensitiveParameter]`, so the issuer you pass is
+  hidden from traces as well.
+- The class name of what your fetcher throws is shown cut to 80 characters ("…" appended), with bytes that are
+  not UTF-8 replaced and control, format and separator characters (U+202E, say) escaped as `\uxxxx`, as for
+  any other shown value.
+- A key set request that fails after the deadline raises the timeout error, as a discovery URL already did.
+  Before, it raised the request's own failure (an HTTP status, say).
+- A `DiscoveryException` from your fetcher with a code from 100 to 999 (before: 100 to 599) is shown as that
+  HTTP status, the bound every Rakomi SDK uses; a code outside it is not kept as the error's code.
+
 ## 0.2.4
 
 Security: an exception from your own fetcher never reaches the discovery error.
