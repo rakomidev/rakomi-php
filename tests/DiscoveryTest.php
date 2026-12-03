@@ -182,6 +182,7 @@ final class DiscoveryTest extends TestCase
     {
         yield 'object nested too deeply' => ['{"a":' . str_repeat('[', 40) . str_repeat(']', 40) . '}'];
         yield 'deep object with leading whitespace' => [" \n" . str_repeat('{"a":', 40) . '1' . str_repeat('}', 40)];
+        yield 'deep object after every JSON whitespace' => [" \t\r\n" . str_repeat('{"a":', 40) . '1' . str_repeat('}', 40)];
         yield 'member name with NUL' => ['{"\\u0000x":1,"issuer":"' . self::ISSUER . '"}'];
         yield 'deep and malformed object' => ['{"a":' . str_repeat('[', 40)];
         yield 'malformed, then deep object' => ['{"a": ,' . str_repeat('[', 40)];
@@ -246,6 +247,35 @@ final class DiscoveryTest extends TestCase
      * @dataProvider nonUtf8ObjectsTheScanWouldRefuse
      */
     public function testANonUtf8ObjectFallsThroughBeforeTheScan(string $body): void
+    {
+        $calls = [];
+        $result = Discovery::discover(self::ISSUER, self::fetcher([
+            self::AS_URL => $body,
+            self::OIDC_URL => self::json(self::metadata()),
+            self::JWKS_URL => self::jwks(),
+        ], $calls));
+        self::assertSame(self::ISSUER, $result['issuer']);
+        self::assertSame([self::AS_URL, self::OIDC_URL, self::JWKS_URL], $calls);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function deepObjectsAfterNonJsonWhitespace(): iterable
+    {
+        $deep = str_repeat('{"a":', 40) . '1' . str_repeat('}', 40);
+        yield 'NO-BREAK SPACE' => ["\u{A0}" . $deep];
+        yield 'IDEOGRAPHIC SPACE' => ["\u{3000}" . $deep];
+        yield 'vertical tab' => ["\x0B" . $deep];
+        yield 'form feed' => ["\x0C" . $deep];
+        yield 'NUL' => ["\x00" . $deep];
+    }
+
+    /**
+     * Only JSON whitespace (space, tab, line feed, carriage return) may come before the "{" of a
+     * body that starts as an object; after any other character it is not JSON and falls through.
+     *
+     * @dataProvider deepObjectsAfterNonJsonWhitespace
+     */
+    public function testOnlyJsonWhitespaceMayPrecedeAnObject(string $body): void
     {
         $calls = [];
         $result = Discovery::discover(self::ISSUER, self::fetcher([
