@@ -712,9 +712,23 @@ final class DiscoveryTest extends TestCase
     private static function traceStrings(\Throwable $e): array
     {
         $strings = [];
-        $walk = static function (mixed $value) use (&$walk, &$strings): void {
+        $seen = [];
+        $walk = static function (mixed $value) use (&$walk, &$strings, &$seen): void {
             if (is_string($value)) {
                 $strings[] = $value;
+            } elseif ($value instanceof \Throwable) {
+                // An exception passed as an argument: its message, its own trace and its previous chain.
+                $id = spl_object_id($value);
+                if (isset($seen[$id])) {
+                    return;
+                }
+                $seen[$id] = true;
+                $strings[] = $value->getMessage();
+                $strings[] = $value->getTraceAsString();
+                foreach ($value->getTrace() as $frame) {
+                    $walk($frame['args'] ?? []);
+                }
+                $walk($value->getPrevious());
             } elseif (is_array($value) || ($value instanceof \stdClass)) {
                 foreach ((array) $value as $key => $item) {
                     $strings[] = (string) $key;
@@ -722,10 +736,7 @@ final class DiscoveryTest extends TestCase
                 }
             }
         };
-        foreach ($e->getTrace() as $frame) {
-            $walk($frame['args'] ?? []);
-        }
-        $strings[] = $e->getTraceAsString();
+        $walk($e);
         return $strings;
     }
 

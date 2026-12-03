@@ -95,25 +95,18 @@ final class Discovery
         try {
             return self::run($issuer, $fetcher, $timeout);
         } catch (DiscoveryException $e) {
-            throw self::rethrown($e);
+            // Raised here, where discovery is called, from the message and code only: the trace of the one raised
+            // deeper holds the arguments of the calls it went through (a requested URL, a value read from a
+            // document). It is never passed to a call either, so no trace holds it as an argument.
+            throw new DiscoveryException($e->getMessage(), $e->getCode());
         }
-    }
-
-    /**
-     * A DiscoveryException raised where discovery is called: the trace of one raised deeper holds the
-     * arguments of the calls it went through, a requested URL or a value read from a document among them
-     * (where PHP keeps arguments in traces, zend.exception_ignore_args off).
-     */
-    private static function rethrown(DiscoveryException $e): DiscoveryException
-    {
-        return new DiscoveryException($e->getMessage(), $e->getCode());
     }
 
     /**
      * @param callable(string): string|null $fetcher
      * @return array<string, mixed>
      */
-    private static function run(string $issuer, ?callable $fetcher, float $timeout): array
+    private static function run(#[\SensitiveParameter] string $issuer, ?callable $fetcher, float $timeout): array
     {
         $loopback = self::validateIssuer($issuer);
         if (!($timeout > 0) || is_infinite($timeout)) {
@@ -121,7 +114,7 @@ final class Discovery
         }
         $deadline = self::now() + $timeout;
         $ownFetcher = $fetcher === null;
-        $fetcher ??= static fn (string $url): string => self::fetch($url, $deadline - self::now(), $loopback);
+        $fetcher ??= static fn (#[\SensitiveParameter] string $url): string => self::fetch($url, $deadline - self::now(), $loopback);
 
         $metadata = null;
         $lastError = null;
@@ -173,7 +166,7 @@ final class Discovery
         try {
             self::validateIssuer($issuer);
         } catch (DiscoveryException $e) {
-            throw self::rethrown($e);
+            throw new DiscoveryException($e->getMessage(), $e->getCode());
         }
         $start = strpos($issuer, '://') + 3;
         $originLength = $start + strcspn($issuer, '/', $start);
@@ -471,7 +464,7 @@ final class Discovery
      * more than MAX_DEPTH arrays and objects inside one another (brackets outside strings), or a
      * string holds a `\u` escape of a UTF-16 surrogate that is not half of a pair.
      */
-    private static function refusal(string $body): ?string
+    private static function refusal(#[\SensitiveParameter] string $body): ?string
     {
         // The four hex digits of a \u escape at $at, or null; constant work per escape, so the
         // whole scan is one linear pass over the body.
@@ -530,7 +523,7 @@ final class Discovery
      * controls, code points unassigned in PCRE's Unicode tables, private use, U+2028, U+2029) is
      * escaped as \uxxxx.
      */
-    private static function display(string $value): string
+    private static function display(#[\SensitiveParameter] string $value): string
     {
         $scheme = strpos($value, '://');
         if ($scheme !== false) {
