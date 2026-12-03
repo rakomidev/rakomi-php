@@ -37,7 +37,7 @@ final class Discovery
     /** Largest response body read, in bytes. */
     public const MAX_BODY_BYTES = 1048576;
 
-    /** Longest issuer or URL value shown in an error message, in characters. */
+    /** Longest issuer, URL or field name shown in an error message, in characters. */
     private const DISPLAY_LIMIT = 80;
 
     private const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
@@ -117,7 +117,7 @@ final class Discovery
             || $jwks->keys === []
             || array_filter($jwks->keys, static fn ($key): bool => !$key instanceof \stdClass) !== []
         ) {
-            throw new DiscoveryException("Key set is missing a non-empty 'keys' array of objects.");
+            throw new DiscoveryException('Key set is missing a non-empty ' . self::display('keys') . ' array of objects.');
         }
 
         $result = self::toArray($metadata);
@@ -232,8 +232,9 @@ final class Discovery
      */
     private static function checkUrl(mixed $url, string $name, bool $allowLoopbackHttp): array
     {
+        $shown = self::display($name);
         $insecure = new DiscoveryException(
-            "'$name' must be an https URL (http only for localhost, 127.0.0.1 or [::1])."
+            "$shown must be an https URL (http only for localhost, 127.0.0.1 or [::1])."
         );
         if (!is_string($url) || $url === '' || preg_match('/(*UCP)[\s\p{Cc}]/u', $url) !== 0) {
             throw $insecure;
@@ -248,7 +249,7 @@ final class Discovery
         $start = strlen($scheme) + 3;
         $authority = substr($url, $start, strcspn($url, '/?#', $start));
         if (str_contains($authority, '@')) {
-            throw new DiscoveryException("'$name' must not carry user information.");
+            throw new DiscoveryException("$shown must not carry user information.");
         }
         $host = (string) preg_replace('/:[0-9]+$/', '', $authority);
         if ($host === '' || str_contains($authority, '\\')) {
@@ -268,10 +269,10 @@ final class Discovery
     private static function checkMetadata(\stdClass $document, string $issuer, bool $openIdConfiguration, bool $loopback): void
     {
         if (!property_exists($document, 'issuer')) {
-            throw new DiscoveryException("Discovery document is missing 'issuer'.");
+            throw new DiscoveryException('Discovery document is missing ' . self::display('issuer') . '.');
         }
         if (!is_string($document->issuer)) {
-            throw new DiscoveryException("Discovery document field 'issuer' is not a string.");
+            throw new DiscoveryException('Discovery document field ' . self::display('issuer') . ' is not a string.');
         }
         if ($document->issuer !== $issuer) {
             throw new DiscoveryException(sprintf(
@@ -286,7 +287,7 @@ final class Discovery
             : self::REQUIRED_FIELDS;
         foreach ($required as $field) {
             if (!property_exists($document, $field) || $document->{$field} === '' || $document->{$field} === []) {
-                throw new DiscoveryException("Discovery document is missing '$field'.");
+                throw new DiscoveryException('Discovery document is missing ' . self::display($field) . '.');
             }
         }
 
@@ -296,7 +297,9 @@ final class Discovery
                 self::checkUrl($value, $field, $loopback);
             } elseif (in_array($field, self::STRING_ARRAY_FIELDS, true)) {
                 if (!is_array($value) || array_filter($value, static fn ($item): bool => !is_string($item)) !== []) {
-                    throw new DiscoveryException("Discovery document field '$field' is not an array of strings.");
+                    throw new DiscoveryException(
+                        'Discovery document field ' . self::display($field) . ' is not an array of strings.'
+                    );
                 }
             }
         }
@@ -348,7 +351,10 @@ final class Discovery
         return json_decode(json_encode($object, JSON_THROW_ON_ERROR), true, 512, JSON_THROW_ON_ERROR);
     }
 
-    /** A value for an error message: user information removed, at most DISPLAY_LIMIT characters, quoted. */
+    /**
+     * A value for an error message (an issuer, a URL, or a field name read from a document): user
+     * information removed, at most DISPLAY_LIMIT characters, quoted and escaped.
+     */
     private static function display(string $value): string
     {
         $scheme = strpos($value, '://');
