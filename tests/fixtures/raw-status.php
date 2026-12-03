@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-// A raw HTTP server for FetchTest: answers GET /<code> with the status line "HTTP/1.1 <code> Odd" as it is,
-// which the built-in PHP server would not send for a code outside 100-599.
+// A raw HTTP server for FetchTest: answers GET /<code> with exactly the status line "HTTP/1.1 <code> Odd",
+// whatever the code, so the status line under test does not depend on the built-in PHP server.
 $server = stream_socket_server('tcp://' . $argv[1]);
 if ($server === false) {
     exit(1);

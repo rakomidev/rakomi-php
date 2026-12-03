@@ -112,27 +112,31 @@ final class FetchTest extends TestCase
         Discovery::fetch(self::$base . '/ok', 5);
     }
 
-    /** @return iterable<string, array{string}> */
-    public static function statusesOutsideHttp(): iterable
+    /** @return iterable<string, array{string, string, int}> */
+    public static function oddStatusLines(): iterable
     {
-        yield 'two digits' => ['99'];
-        yield 'above 599' => ['600'];
-        yield 'four digits' => ['1000'];
+        // cURL reads only a three-digit status: a shorter or longer one is no HTTP answer at all.
+        yield 'two digits' => ['99', 'Request failed.', 0];
+        yield 'three digits above 599' => ['600', 'Unexpected HTTP status 600.', 600];
+        yield 'four digits' => ['1000', 'Request failed.', 0];
     }
 
     /**
-     * A status line with a code outside 100-599 (an HTTP status other than 200 included) is a failed request, never a 200 body.
+     * A status line with a code outside 100-999 is a failed request; a three-digit code other than 200
+     * (one above 599 included) is that HTTP status. Never a body.
      *
-     * @dataProvider statusesOutsideHttp
+     * @dataProvider oddStatusLines
      */
-    public function testAStatusOutsideHttpIsAFailedRequest(string $code): void
+    public function testAnOddStatusLineIsAFailedRequest(string $code, string $message, int $errorCode): void
     {
         try {
             Discovery::fetch(self::$rawBase . '/' . $code, 5, true);
             self::fail("Status $code was read as a body.");
         } catch (DiscoveryException $e) {
-            self::assertNotSame(404, $e->getCode());
-            self::assertStringNotContainsString('127.0.0.1', $e->getMessage());
+            self::assertSame(DiscoveryException::class, get_class($e));
+            self::assertSame($message, $e->getMessage());
+            self::assertSame($errorCode, $e->getCode());
+            self::assertNull($e->getPrevious());
         }
         self::assertSame('{}', Discovery::fetch(self::$rawBase . '/200', 5, true));
     }
