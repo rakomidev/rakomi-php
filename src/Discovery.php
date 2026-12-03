@@ -37,7 +37,7 @@ final class Discovery
     /** Largest response body read, in bytes. */
     public const MAX_BODY_BYTES = 1048576;
 
-    /** Longest issuer or URL value shown in an error message, in characters. */
+    /** Longest issuer, URL or field name shown in an error message, in characters. */
     private const DISPLAY_LIMIT = 80;
 
     private const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
@@ -95,7 +95,7 @@ final class Discovery
         foreach (self::discoveryUrls($issuer) as $index => $url) {
             try {
                 $document = self::decodeObject(self::get($fetcher, $url, $deadline, $timeout), 'discovery document');
-            } catch (DiscoveryException $e) {
+            } catch (UnreadableDocument $e) {
                 self::assertBeforeDeadline($deadline, $timeout);
                 if ($e->getCode() !== 404) {
                     $lastError = $e;
@@ -117,7 +117,7 @@ final class Discovery
             || $jwks->keys === []
             || array_filter($jwks->keys, static fn ($key): bool => !$key instanceof \stdClass) !== []
         ) {
-            throw new DiscoveryException("Key set is missing a non-empty 'keys' array of objects.");
+            throw new DiscoveryException('Key set is missing a non-empty ' . self::display('keys') . ' array of objects.');
         }
 
         $result = self::toArray($metadata);
@@ -232,8 +232,9 @@ final class Discovery
      */
     private static function checkUrl(mixed $url, string $name, bool $allowLoopbackHttp): array
     {
+        $shown = self::display($name);
         $insecure = new DiscoveryException(
-            "'$name' must be an https URL (http only for localhost, 127.0.0.1 or [::1])."
+            "$shown must be an https URL (http only for localhost, 127.0.0.1 or [::1])."
         );
         if (!is_string($url) || $url === '' || preg_match('/(*UCP)[\s\p{Cc}]/u', $url) !== 0) {
             throw $insecure;
@@ -248,7 +249,7 @@ final class Discovery
         $start = strlen($scheme) + 3;
         $authority = substr($url, $start, strcspn($url, '/?#', $start));
         if (str_contains($authority, '@')) {
-            throw new DiscoveryException("'$name' must not carry user information.");
+            throw new DiscoveryException("$shown must not carry user information.");
         }
         $host = (string) preg_replace('/:[0-9]+$/', '', $authority);
         if ($host === '' || str_contains($authority, '\\')) {
@@ -268,10 +269,10 @@ final class Discovery
     private static function checkMetadata(\stdClass $document, string $issuer, bool $openIdConfiguration, bool $loopback): void
     {
         if (!property_exists($document, 'issuer')) {
-            throw new DiscoveryException("Discovery document is missing 'issuer'.");
+            throw new DiscoveryException('Discovery document is missing ' . self::display('issuer') . '.');
         }
         if (!is_string($document->issuer)) {
-            throw new DiscoveryException("Discovery document field 'issuer' is not a string.");
+            throw new DiscoveryException('Discovery document field ' . self::display('issuer') . ' is not a string.');
         }
         if ($document->issuer !== $issuer) {
             throw new DiscoveryException(sprintf(
@@ -286,7 +287,7 @@ final class Discovery
             : self::REQUIRED_FIELDS;
         foreach ($required as $field) {
             if (!property_exists($document, $field) || $document->{$field} === '' || $document->{$field} === []) {
-                throw new DiscoveryException("Discovery document is missing '$field'.");
+                throw new DiscoveryException('Discovery document is missing ' . self::display($field) . '.');
             }
         }
 
@@ -296,23 +297,32 @@ final class Discovery
                 self::checkUrl($value, $field, $loopback);
             } elseif (in_array($field, self::STRING_ARRAY_FIELDS, true)) {
                 if (!is_array($value) || array_filter($value, static fn ($item): bool => !is_string($item)) !== []) {
-                    throw new DiscoveryException("Discovery document field '$field' is not an array of strings.");
+                    throw new DiscoveryException(
+                        'Discovery document field ' . self::display($field) . ' is not an array of strings.'
+                    );
                 }
             }
         }
     }
 
-    /** @param callable(string): string $fetcher */
+    /**
+     * @param callable(string): string $fetcher
+     * @throws UnreadableDocument when the fetch failed (the deadline is a plain DiscoveryException)
+     */
     private static function get(callable $fetcher, string $url, float $deadline, float $timeout): string
     {
         self::assertBeforeDeadline($deadline, $timeout);
-        $body = $fetcher($url);
+        try {
+            $body = $fetcher($url);
+        } catch (DiscoveryException $e) {
+            throw new UnreadableDocument($e->getMessage(), $e->getCode(), $e);
+        }
         self::assertBeforeDeadline($deadline, $timeout);
         if (!is_string($body)) {
-            throw new DiscoveryException('The fetcher did not return a string.');
+            throw new UnreadableDocument('The fetcher did not return a string.');
         }
         if (strlen($body) > self::MAX_BODY_BYTES) {
-            throw new DiscoveryException('Response is larger than ' . self::MAX_BODY_BYTES . ' bytes.');
+            throw new UnreadableDocument('Response is larger than ' . self::MAX_BODY_BYTES . ' bytes.');
         }
         return $body;
     }
@@ -329,15 +339,30 @@ final class Discovery
         return hrtime(true) / 1e9;
     }
 
+    /**
+     * A body whose JSON root is an object is read. When the parser refuses such a body only
+     * for its nesting depth or for a member name PHP objects cannot hold (one starting with
+     * NUL), the object was still received: that is a DiscoveryException, which stops discovery.
+     *
+     * @throws UnreadableDocument when the body is not JSON or its root is not an object
+     */
     private static function decodeObject(string $body, string $what): \stdClass
     {
         try {
             $data = json_decode($body, false, 32, JSON_THROW_ON_ERROR);
-        } catch (\JsonException) {
-            throw new DiscoveryException("The $what is not valid JSON.");
+        } catch (\JsonException $e) {
+            if (str_starts_with(ltrim($body, " \t\n\r"), '{')) {
+                if ($e->getCode() === JSON_ERROR_DEPTH) {
+                    throw new DiscoveryException("The $what is nested too deeply.");
+                }
+                if ($e->getCode() === JSON_ERROR_INVALID_PROPERTY_NAME) {
+                    throw new DiscoveryException("The $what has a member name starting with NUL.");
+                }
+            }
+            throw new UnreadableDocument("The $what is not valid JSON.");
         }
         if (!$data instanceof \stdClass) {
-            throw new DiscoveryException("The $what is not a JSON object.");
+            throw new UnreadableDocument("The $what is not a JSON object.");
         }
         return $data;
     }
@@ -348,7 +373,10 @@ final class Discovery
         return json_decode(json_encode($object, JSON_THROW_ON_ERROR), true, 512, JSON_THROW_ON_ERROR);
     }
 
-    /** A value for an error message: user information removed, at most DISPLAY_LIMIT characters, quoted. */
+    /**
+     * A value for an error message (an issuer, a URL, or a field name read from a document): user
+     * information removed, at most DISPLAY_LIMIT characters, quoted and escaped.
+     */
     private static function display(string $value): string
     {
         $scheme = strpos($value, '://');
