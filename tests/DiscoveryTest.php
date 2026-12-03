@@ -823,6 +823,51 @@ final class DiscoveryTest extends TestCase
         }
     }
 
+    /**
+     * A class declared at run time with the given short name, in this test's namespace (PHP names take any
+     * byte from 0x80 to 0xff, so a name can hold U+202E or bytes that are not UTF-8).
+     *
+     * @return class-string<\RuntimeException>
+     */
+    private static function exceptionClass(string $shortName): string
+    {
+        $class = __NAMESPACE__ . '\\' . $shortName;
+        if (!class_exists($class, false)) {
+            eval('namespace ' . __NAMESPACE__ . '; final class ' . $shortName . ' extends \\RuntimeException {}');
+        }
+        return $class;
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function exceptionClassNames(): iterable
+    {
+        yield 'bidirectional override and NEL' => ["Fetch\u{202E}Failed\u{0085}Error", 'Rakomi\\Tests\\Fetch\\u202eFailed\\u0085Error'];
+        yield 'longer than 80 characters' => [
+            'Fetch' . str_repeat('X', 100),
+            'Rakomi\\Tests\\Fetch' . str_repeat('X', 80 - strlen('Rakomi\\Tests\\Fetch')) . '…',
+        ];
+        yield 'not UTF-8' => ["Fetch\xffFailed", "Rakomi\\Tests\\Fetch\u{FFFD}Failed"];
+    }
+
+    /**
+     * The class name of what the caller's fetcher throws is cut to 80 characters and escaped like any
+     * shown value: no control, format or separator character, and valid UTF-8.
+     *
+     * @dataProvider exceptionClassNames
+     */
+    public function testTheFetcherExceptionClassNameIsCutAndEscaped(string $shortName, string $shown): void
+    {
+        $class = self::exceptionClass($shortName);
+        $fetcher = static fn (string $url): string => throw new $class('failed');
+        try {
+            Discovery::discover(self::ISSUER, $fetcher);
+            self::fail('Discovery succeeded where it must fail.');
+        } catch (DiscoveryException $e) {
+            self::assertSame("Request failed: the fetcher threw $shown.", $e->getMessage());
+            self::assertSame(1, preg_match('/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]*$/u', $e->getMessage()));
+        }
+    }
+
     public function testACallerFetcherFailureFallsThroughToTheNextUrl(): void
     {
         $calls = [];

@@ -397,7 +397,7 @@ final class Discovery
         }
         $class = new \ReflectionClass($e);
         return 'Request failed: the fetcher threw '
-            . ($class->isAnonymous() ? 'an exception of an anonymous class' : $class->getName()) . '.';
+            . ($class->isAnonymous() ? 'an exception of an anonymous class' : self::displayName($class->getName())) . '.';
     }
 
     /** The code of a DiscoveryException when it is a three-digit status (100-999, the bound every
@@ -535,10 +535,37 @@ final class Discovery
                 $value = substr($value, 0, $start) . substr($authority, $at + 1) . substr($value, $start + $length);
             }
         }
-        if (preg_match('/^.{' . self::DISPLAY_LIMIT . '}(?=.)/su', $value, $match) === 1) {
-            $value = $match[0] . '…';
+        return self::escaped((string) json_encode(
+            self::cut($value),
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE,
+        ));
+    }
+
+    /**
+     * A name for an error message, shown as it is but for these: bytes that are not UTF-8 become U+FFFD,
+     * at most DISPLAY_LIMIT characters ("…" appended when cut), and the characters display() escapes
+     * are escaped as \uxxxx.
+     */
+    private static function displayName(#[\SensitiveParameter] string $name): string
+    {
+        return self::escaped(self::cut($name));
+    }
+
+    /** Valid UTF-8 (U+FFFD for any other byte), at most DISPLAY_LIMIT characters, "…" appended when cut. */
+    private static function cut(#[\SensitiveParameter] string $text): string
+    {
+        if (preg_match('//u', $text) !== 1) {
+            $text = (string) json_decode((string) json_encode($text, JSON_INVALID_UTF8_SUBSTITUTE));
         }
-        $quoted = (string) json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+        if (preg_match('/^.{' . self::DISPLAY_LIMIT . '}(?=.)/su', $text, $match) === 1) {
+            $text = $match[0] . '…';
+        }
+        return $text;
+    }
+
+    /** Every character of the categories Cc, Cf, Cn, Co, Zl and Zp in valid UTF-8 text escaped as \uxxxx. */
+    private static function escaped(#[\SensitiveParameter] string $text): string
+    {
         return (string) preg_replace_callback(
             '/[\p{Cc}\p{Cf}\p{Cn}\p{Co}\p{Zl}\p{Zp}]/u',
             // json_encode() gives a non-ASCII character as \uXXXX escapes (a surrogate pair above
@@ -546,7 +573,7 @@ final class Discovery
             static fn (array $match): string => strlen($match[0]) === 1
                 ? sprintf('\\u%04x', ord($match[0]))
                 : trim((string) json_encode($match[0]), '"'),
-            $quoted,
+            $text,
         );
     }
 }
