@@ -13,6 +13,6 @@ final class UnreadableDocument extends \RuntimeException
 {
     public function asDiscoveryException(): DiscoveryException
     {
-        return new DiscoveryException($this->getMessage(), $this->getCode(), $this->getPrevious());
+        return new DiscoveryException($this->getMessage(), $this->getCode());
     }
 }

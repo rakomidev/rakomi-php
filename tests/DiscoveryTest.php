@@ -534,7 +534,7 @@ final class DiscoveryTest extends TestCase
         ];
         yield 'key set request failed' => [
             [self::OIDC_URL => $metadata, self::JWKS_URL => new DiscoveryException('Request failed.')],
-            'Request failed.',
+            'Request failed',
         ];
         yield 'key set not JSON' => [[self::OIDC_URL => $metadata, self::JWKS_URL => '<html>'], 'key set is not valid JSON'];
         yield 'key set not an object' => [[self::OIDC_URL => $metadata, self::JWKS_URL => '[]'], 'key set is not a JSON object'];
@@ -565,6 +565,106 @@ final class DiscoveryTest extends TestCase
     {
         $e = self::refused([self::AS_URL => new DiscoveryException('Unexpected HTTP status 503.', 503)]);
         self::assertStringContainsString('status 503', $e->getMessage());
+    }
+
+    /**
+     * What a caller's fetcher throws can quote the URL, its authority or its host.
+     *
+     * @return iterable<string, array{\Closure(string): \Exception, string}>
+     */
+    public static function callerFetcherFailures(): iterable
+    {
+        yield 'DiscoveryException quoting the URL' => [
+            static fn (string $url): \Exception => new DiscoveryException("GET $url failed", 0, new \RuntimeException($url)),
+            'the fetcher threw Rakomi\\DiscoveryException',
+        ];
+        yield 'DiscoveryException with a status quoting the URL' => [
+            static fn (string $url): \Exception => new DiscoveryException("GET $url answered 503", 503),
+            'Unexpected HTTP status 503.',
+        ];
+        yield 'RuntimeException quoting the URL' => [
+            static fn (string $url): \Exception => new \RuntimeException("cURL error 6: Could not resolve host $url"),
+            'the fetcher threw RuntimeException',
+        ];
+        yield 'exception of an anonymous class' => [
+            static fn (string $url): \Exception => new class ("connect to $url") extends \RuntimeException {
+            },
+            'an exception of an anonymous class',
+        ];
+    }
+
+    private static function assertCarriesNoUrl(DiscoveryException $e, string $host): void
+    {
+        self::assertNull($e->getPrevious());
+        self::assertStringNotContainsString($host, $e->getMessage());
+        self::assertStringNotContainsString('://', $e->getMessage());
+        self::assertStringNotContainsString('.well-known', $e->getMessage());
+        self::assertStringNotContainsString('jwks', $e->getMessage());
+        self::assertStringNotContainsString('@', $e->getMessage());
+    }
+
+    /**
+     * @dataProvider callerFetcherFailures
+     * @param \Closure(string): \Exception $failure
+     */
+    public function testACallerFetcherFailureOnTheDiscoveryUrlsShowsNoUrl(\Closure $failure, string $message): void
+    {
+        $issuer = 'https://tenant-secret-host.example';
+        $calls = [];
+        $fetcher = static function (string $url) use ($failure, &$calls): string {
+            $calls[] = $url;
+            throw $failure(str_replace('://', '://user:pass@', $url));
+        };
+        try {
+            Discovery::discover($issuer, $fetcher);
+            self::fail('Discovery succeeded where it must fail.');
+        } catch (DiscoveryException $e) {
+            self::assertSame(DiscoveryException::class, get_class($e));
+            self::assertStringContainsString($message, $e->getMessage());
+            self::assertCarriesNoUrl($e, 'tenant-secret-host');
+        }
+        self::assertCount(2, $calls);
+    }
+
+    /**
+     * @dataProvider callerFetcherFailures
+     * @param \Closure(string): \Exception $failure
+     */
+    public function testACallerFetcherFailureOnTheJwksUriShowsNoUrl(\Closure $failure, string $message): void
+    {
+        $jwksUri = 'https://keys-secret-host.example/jwks.json';
+        $fetcher = static function (string $url) use ($failure, $jwksUri): string {
+            if ($url === self::OIDC_URL) {
+                return self::json(self::metadata(['jwks_uri' => $jwksUri]));
+            }
+            if ($url === $jwksUri) {
+                throw $failure('https://user:pass@keys-secret-host.example/jwks.json');
+            }
+            throw new DiscoveryException('Unexpected HTTP status 404.', 404);
+        };
+        try {
+            Discovery::discover(self::ISSUER, $fetcher);
+            self::fail('Discovery succeeded where it must fail.');
+        } catch (DiscoveryException $e) {
+            self::assertSame(DiscoveryException::class, get_class($e));
+            self::assertStringContainsString($message, $e->getMessage());
+            self::assertCarriesNoUrl($e, 'keys-secret-host');
+        }
+    }
+
+    public function testACallerFetcherFailureFallsThroughToTheNextUrl(): void
+    {
+        $calls = [];
+        $fetcher = static function (string $url) use (&$calls): string {
+            $calls[] = $url;
+            return match ($url) {
+                self::AS_URL => throw new \RuntimeException("connect to $url refused"),
+                self::OIDC_URL => self::json(self::metadata()),
+                default => self::jwks(),
+            };
+        };
+        self::assertSame(self::ISSUER, Discovery::discover(self::ISSUER, $fetcher)['issuer']);
+        self::assertSame([self::AS_URL, self::OIDC_URL, self::JWKS_URL], $calls);
     }
 
     /** @return iterable<string, array{string}> */

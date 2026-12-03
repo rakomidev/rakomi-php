@@ -80,6 +80,9 @@ final class Discovery
      *        answered 200, or throws DiscoveryException, with code 404 when the document
      *        does not exist. It must not follow redirects. Discovery checks the deadline
      *        before and after each call. Defaults to a cURL fetcher without redirects.
+     *        What this fetcher throws (any Exception) is a failed request: the error
+     *        discovery raises names only its class and code, never its message, and does
+     *        not keep it as the previous exception, so no URL or host it carries is shown.
      * @param float $timeout Seconds allowed for the whole call; must be positive.
      * @return array<string, mixed> Discovery metadata plus the key set under `jwks`.
      * @throws DiscoveryException
@@ -91,13 +94,14 @@ final class Discovery
             throw new DiscoveryException('The timeout must be a positive number of seconds.');
         }
         $deadline = self::now() + $timeout;
+        $ownFetcher = $fetcher === null;
         $fetcher ??= static fn (string $url): string => self::fetch($url, $deadline - self::now(), $loopback);
 
         $metadata = null;
         $lastError = null;
         foreach (self::discoveryUrls($issuer) as $index => $url) {
             try {
-                $document = self::decodeObject(self::get($fetcher, $url, $deadline, $timeout), 'discovery document');
+                $document = self::decodeObject(self::get($fetcher, $ownFetcher, $url, $deadline, $timeout), 'discovery document');
             } catch (UnreadableDocument $e) {
                 self::assertBeforeDeadline($deadline, $timeout);
                 if ($e->getCode() !== 404) {
@@ -114,7 +118,7 @@ final class Discovery
         }
 
         try {
-            $jwks = self::decodeObject(self::get($fetcher, $metadata->jwks_uri, $deadline, $timeout), 'key set');
+            $jwks = self::decodeObject(self::get($fetcher, $ownFetcher, $metadata->jwks_uri, $deadline, $timeout), 'key set');
         } catch (UnreadableDocument $e) {
             throw $e->asDiscoveryException();
         }
@@ -313,16 +317,23 @@ final class Discovery
     }
 
     /**
+     * The built-in fetcher throws only fixed texts, kept as they are. What a caller's fetcher throws may
+     * quote the URL, its authority or its host, so only its class and code are shown, and the exception
+     * itself is never kept as the previous one.
+     *
      * @param callable(string): string $fetcher
      * @throws UnreadableDocument when the fetch failed (the deadline is a plain DiscoveryException)
      */
-    private static function get(callable $fetcher, string $url, float $deadline, float $timeout): string
+    private static function get(callable $fetcher, bool $ownFetcher, string $url, float $deadline, float $timeout): string
     {
         self::assertBeforeDeadline($deadline, $timeout);
         try {
             $body = $fetcher($url);
         } catch (DiscoveryException $e) {
-            throw new UnreadableDocument($e->getMessage(), $e->getCode(), $e);
+            $code = $e->getCode();
+            throw new UnreadableDocument($ownFetcher ? $e->getMessage() : self::fetcherFailure($e), $code);
+        } catch (\Exception $e) {
+            throw new UnreadableDocument(self::fetcherFailure($e));
         }
         self::assertBeforeDeadline($deadline, $timeout);
         if (!is_string($body)) {
@@ -332,6 +343,17 @@ final class Discovery
             throw new UnreadableDocument('Response is larger than ' . self::MAX_BODY_BYTES . ' bytes.');
         }
         return $body;
+    }
+
+    private static function fetcherFailure(\Exception $e): string
+    {
+        $code = $e->getCode();
+        if ($e instanceof DiscoveryException && is_int($code) && $code >= 100 && $code <= 599) {
+            return "Unexpected HTTP status $code.";
+        }
+        $class = new \ReflectionClass($e);
+        return 'Request failed: the fetcher threw '
+            . ($class->isAnonymous() ? 'an exception of an anonymous class' : $class->getName()) . '.';
     }
 
     private static function assertBeforeDeadline(float $deadline, float $timeout): void
