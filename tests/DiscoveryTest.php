@@ -291,6 +291,31 @@ final class DiscoveryTest extends TestCase
         self::assertSame([self::AS_URL], $calls);
     }
 
+    /** @return iterable<string, array{string, string}> Cc, Cf and Zl characters and their escapes. */
+    public static function unsafeCharacters(): iterable
+    {
+        yield 'DEL' => ["\x7F", '\\u007f'];
+        yield 'NEL' => ["\u{85}", '\\u0085'];
+        yield 'CSI' => ["\u{9B}", '\\u009b'];
+        yield 'RIGHT-TO-LEFT OVERRIDE' => ["\u{202E}", '\\u202e'];
+        yield 'LINE SEPARATOR' => ["\u{2028}", '\\u2028'];
+        yield 'PARAGRAPH SEPARATOR' => ["\u{2029}", '\\u2029'];
+        yield 'LEFT-TO-RIGHT MARK' => ["\u{200E}", '\\u200e'];
+        yield 'LANGUAGE TAG' => ["\u{E0001}", '\\udb40\\udc01'];
+    }
+
+    /** @dataProvider unsafeCharacters */
+    public function testMessagesEscapeControlFormatAndSeparatorCharacters(string $character, string $escaped): void
+    {
+        $e = self::refused([self::AS_URL => self::json(self::asMetadata(['issuer' => "https://evil{$character}.example"]))]);
+        self::assertStringNotContainsString($character, $e->getMessage());
+        self::assertStringContainsString("\"https://evil{$escaped}.example\"", $e->getMessage());
+
+        $e = self::refused([self::AS_URL => self::json(self::asMetadata(["a{$character}_endpoint" => 1]))]);
+        self::assertStringNotContainsString($character, $e->getMessage());
+        self::assertStringContainsString("\"a{$escaped}_endpoint\"", $e->getMessage());
+    }
+
     /** @dataProvider openIdOnlyFields */
     public function testAnOpenIdConnectDocumentNeedsItsOwnFields(string $field): void
     {

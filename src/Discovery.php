@@ -375,7 +375,9 @@ final class Discovery
 
     /**
      * A value for an error message (an issuer, a URL, or a field name read from a document): user
-     * information removed, at most DISPLAY_LIMIT characters, quoted and escaped.
+     * information removed, at most DISPLAY_LIMIT characters, quoted and escaped. Every character of
+     * the Unicode categories Cc, Cf, Zl and Zp (DEL, C1 controls, NEL, bidirectional controls,
+     * U+2028, U+2029) is escaped as \uxxxx.
      */
     private static function display(string $value): string
     {
@@ -392,6 +394,15 @@ final class Discovery
         if (preg_match('/^.{' . self::DISPLAY_LIMIT . '}(?=.)/su', $value, $match) === 1) {
             $value = $match[0] . '…';
         }
-        return (string) json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+        $quoted = (string) json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+        return (string) preg_replace_callback(
+            '/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u',
+            // json_encode() gives a non-ASCII character as \uXXXX escapes (a surrogate pair above
+            // U+FFFF); DEL is the one ASCII character the pattern matches that it leaves as it is.
+            static fn (array $match): string => strlen($match[0]) === 1
+                ? sprintf('\\u%04x', ord($match[0]))
+                : trim((string) json_encode($match[0]), '"'),
+            $quoted,
+        );
     }
 }
