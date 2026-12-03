@@ -144,6 +144,7 @@ final class DiscoveryTest extends TestCase
         yield 'string root' => ['"issuer"'];
         yield 'null root' => ['null'];
         yield 'too deep' => [str_repeat('[', 40) . str_repeat(']', 40)];
+        yield 'unparseable object' => ['{"issuer":'];
         yield 'too large' => [str_repeat(' ', Discovery::MAX_BODY_BYTES + 1)];
     }
 
@@ -175,36 +176,61 @@ final class DiscoveryTest extends TestCase
         self::assertSame([self::AS_URL, self::OIDC_URL], $calls);
     }
 
+    /** @return iterable<string, array{string}> */
+    public static function objectsTheParserRefuses(): iterable
+    {
+        yield 'object nested too deeply' => ['{"a":' . str_repeat('[', 40) . str_repeat(']', 40) . '}'];
+        yield 'deep object with leading whitespace' => [" \n" . str_repeat('{"a":', 40) . '1' . str_repeat('}', 40)];
+        yield 'member name with NUL' => ['{"\\u0000x":1,"issuer":"' . self::ISSUER . '"}'];
+    }
+
+    /**
+     * An object was received, so the document is read: discovery stops and the
+     * OpenID Connect document is not requested.
+     *
+     * @dataProvider objectsTheParserRefuses
+     */
+    public function testAnObjectTheParserRefusesStopsDiscovery(string $body): void
+    {
+        $calls = [];
+        self::refused([
+            self::AS_URL => $body,
+            self::OIDC_URL => self::json(self::metadata()),
+            self::JWKS_URL => self::jwks(),
+        ], $calls);
+        self::assertSame([self::AS_URL], $calls);
+    }
+
     public function testAnEmptyObjectIsReadAndStopsDiscovery(): void
     {
         $calls = [];
         $e = self::refused([self::AS_URL => '{}', self::OIDC_URL => self::json(self::metadata())], $calls);
-        self::assertStringContainsString("missing 'issuer'", $e->getMessage());
+        self::assertStringContainsString('missing "issuer"', $e->getMessage());
         self::assertSame([self::AS_URL], $calls);
     }
 
     /** @return iterable<string, array{array<string, mixed>, string}> */
     public static function badAuthorizationServerDocuments(): iterable
     {
-        yield 'missing token_endpoint' => [['token_endpoint' => null], "missing 'token_endpoint'"];
-        yield 'missing authorization_endpoint' => [['authorization_endpoint' => null], "missing 'authorization_endpoint'"];
-        yield 'missing response_types_supported' => [['response_types_supported' => null], "missing 'response_types_supported'"];
-        yield 'empty jwks_uri' => [['jwks_uri' => ''], "missing 'jwks_uri'"];
-        yield 'empty response types' => [['response_types_supported' => []], "missing 'response_types_supported'"];
-        yield 'response types a string' => [['response_types_supported' => 'code'], "'response_types_supported' is not an array of strings"];
-        yield 'scopes holding a number' => [['scopes_supported' => ['openid', 1]], "'scopes_supported' is not an array of strings"];
-        yield 'scopes an object' => [['scopes_supported' => ['a' => 'openid']], "'scopes_supported' is not an array of strings"];
-        yield 'claims null' => [['claims_supported' => 'null'], "'claims_supported' is not an array of strings"];
-        yield 'jwks_uri a number' => [['jwks_uri' => 1], "'jwks_uri' must be an https URL"];
-        yield 'token endpoint over http' => [['token_endpoint' => 'http://issuer.example/token'], "'token_endpoint' must be an https URL"];
-        yield 'userinfo over http' => [['userinfo_endpoint' => 'http://issuer.example/userinfo'], "'userinfo_endpoint' must be an https URL"];
-        yield 'revocation over http' => [['revocation_endpoint' => 'http://issuer.example/revoke'], "'revocation_endpoint' must be an https URL"];
-        yield 'end session over http' => [['end_session_endpoint' => 'http://issuer.example/logout'], "'end_session_endpoint' must be an https URL"];
-        yield 'any endpoint over http' => [['pushed_authorization_request_endpoint' => 'http://issuer.example/par'], "'pushed_authorization_request_endpoint' must be an https URL"];
-        yield 'endpoint null' => [['registration_endpoint' => 'null'], "'registration_endpoint' must be an https URL"];
-        yield 'loopback endpoint under an https issuer' => [['token_endpoint' => 'http://localhost:3001/token'], "'token_endpoint' must be an https URL"];
-        yield 'endpoint without host' => [['token_endpoint' => 'https:///token'], "'token_endpoint' must be an https URL"];
-        yield 'endpoint with a space' => [['token_endpoint' => 'https://issuer.example/a b'], "'token_endpoint' must be an https URL"];
+        yield 'missing token_endpoint' => [['token_endpoint' => null], 'missing "token_endpoint"'];
+        yield 'missing authorization_endpoint' => [['authorization_endpoint' => null], 'missing "authorization_endpoint"'];
+        yield 'missing response_types_supported' => [['response_types_supported' => null], 'missing "response_types_supported"'];
+        yield 'empty jwks_uri' => [['jwks_uri' => ''], 'missing "jwks_uri"'];
+        yield 'empty response types' => [['response_types_supported' => []], 'missing "response_types_supported"'];
+        yield 'response types a string' => [['response_types_supported' => 'code'], '"response_types_supported" is not an array of strings'];
+        yield 'scopes holding a number' => [['scopes_supported' => ['openid', 1]], '"scopes_supported" is not an array of strings'];
+        yield 'scopes an object' => [['scopes_supported' => ['a' => 'openid']], '"scopes_supported" is not an array of strings'];
+        yield 'claims null' => [['claims_supported' => 'null'], '"claims_supported" is not an array of strings'];
+        yield 'jwks_uri a number' => [['jwks_uri' => 1], '"jwks_uri" must be an https URL'];
+        yield 'token endpoint over http' => [['token_endpoint' => 'http://issuer.example/token'], '"token_endpoint" must be an https URL'];
+        yield 'userinfo over http' => [['userinfo_endpoint' => 'http://issuer.example/userinfo'], '"userinfo_endpoint" must be an https URL'];
+        yield 'revocation over http' => [['revocation_endpoint' => 'http://issuer.example/revoke'], '"revocation_endpoint" must be an https URL'];
+        yield 'end session over http' => [['end_session_endpoint' => 'http://issuer.example/logout'], '"end_session_endpoint" must be an https URL'];
+        yield 'any endpoint over http' => [['pushed_authorization_request_endpoint' => 'http://issuer.example/par'], '"pushed_authorization_request_endpoint" must be an https URL'];
+        yield 'endpoint null' => [['registration_endpoint' => 'null'], '"registration_endpoint" must be an https URL'];
+        yield 'loopback endpoint under an https issuer' => [['token_endpoint' => 'http://localhost:3001/token'], '"token_endpoint" must be an https URL'];
+        yield 'endpoint without host' => [['token_endpoint' => 'https:///token'], '"token_endpoint" must be an https URL'];
+        yield 'endpoint with a space' => [['token_endpoint' => 'https://issuer.example/a b'], '"token_endpoint" must be an https URL'];
     }
 
     /**
@@ -239,7 +265,7 @@ final class DiscoveryTest extends TestCase
         $e = self::refused([
             self::AS_URL => self::json(self::asMetadata(['token_endpoint' => 'https://user:s3cret@issuer.example/token'])),
         ]);
-        self::assertStringContainsString("'token_endpoint' must not carry user information", $e->getMessage());
+        self::assertStringContainsString('"token_endpoint" must not carry user information', $e->getMessage());
         self::assertStringNotContainsString('s3cret', $e->getMessage());
         self::assertStringNotContainsString('user', str_replace('user information', '', $e->getMessage()));
     }
@@ -251,13 +277,27 @@ final class DiscoveryTest extends TestCase
         yield 'id_token_signing_alg_values_supported' => ['id_token_signing_alg_values_supported'];
     }
 
+    public function testAFieldNameFromTheDocumentIsEscapedAndTruncatedInTheMessage(): void
+    {
+        $field = "\x01\"" . str_repeat('x', 100) . '_endpoint';
+        $calls = [];
+        $e = self::refused([
+            self::AS_URL => self::json(self::asMetadata([$field => 'http://issuer.example/x'])),
+            self::OIDC_URL => self::json(self::metadata()),
+        ], $calls);
+        self::assertStringNotContainsString("\x01", $e->getMessage());
+        self::assertStringNotContainsString(str_repeat('x', 79), $e->getMessage());
+        self::assertStringContainsString('"\\u0001\\"' . str_repeat('x', 78) . '…" must be an https URL', $e->getMessage());
+        self::assertSame([self::AS_URL], $calls);
+    }
+
     /** @dataProvider openIdOnlyFields */
     public function testAnOpenIdConnectDocumentNeedsItsOwnFields(string $field): void
     {
         $meta = self::metadata();
         unset($meta[$field]);
         $e = self::refused([self::OIDC_URL => self::json($meta), self::JWKS_URL => self::jwks()]);
-        self::assertStringContainsString("missing '$field'", $e->getMessage());
+        self::assertStringContainsString("missing \"$field\"", $e->getMessage());
     }
 
     /** @return iterable<string, array{string, string}> */
@@ -294,7 +334,7 @@ final class DiscoveryTest extends TestCase
     {
         $calls = [];
         $e = self::refused([self::AS_URL => self::json(self::asMetadata(['issuer' => ['x']])), self::OIDC_URL => self::json(self::metadata())], $calls);
-        self::assertStringContainsString("'issuer' is not a string", $e->getMessage());
+        self::assertStringContainsString('"issuer" is not a string', $e->getMessage());
         self::assertSame([self::AS_URL], $calls);
     }
 
@@ -351,6 +391,8 @@ final class DiscoveryTest extends TestCase
         yield 'another loopback address' => ['http://127.0.0.2:3001'];
         yield 'a host that looks local' => ['http://localhost.example.com'];
         yield 'user information before localhost' => ['http://localhost@example.com'];
+        yield 'a host that starts with 127.0.0.1' => ['http://127.0.0.1.evil.com'];
+        yield 'IPv4-mapped IPv6 loopback' => ['http://[::ffff:127.0.0.1]:3001'];
     }
 
     /** @dataProvider badIssuers */
@@ -395,7 +437,27 @@ final class DiscoveryTest extends TestCase
         $meta['token_endpoint'] = 'http://issuer.example/token';
         $calls = [];
         $e = self::refused([$issuer . Discovery::AUTHORIZATION_SERVER_WELL_KNOWN_PATH => self::json($meta)], $calls, $issuer);
-        self::assertStringContainsString("'token_endpoint' must be an https URL", $e->getMessage());
+        self::assertStringContainsString('"token_endpoint" must be an https URL', $e->getMessage());
+        self::assertSame([$issuer . Discovery::AUTHORIZATION_SERVER_WELL_KNOWN_PATH], $calls);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function loopbackLookalikeHosts(): iterable
+    {
+        yield 'a host that starts with 127.0.0.1' => ['http://127.0.0.1.evil.com/token'];
+        yield 'IPv4-mapped IPv6 loopback' => ['http://[::ffff:127.0.0.1]:3001/token'];
+    }
+
+    /** @dataProvider loopbackLookalikeHosts */
+    public function testALoopbackIssuerRefusesHttpOnALoopbackLookalike(string $endpoint): void
+    {
+        $issuer = 'http://127.0.0.1:3001';
+        $meta = self::asMetadata(['issuer' => $issuer, 'jwks_uri' => $issuer . '/jwks.json', 'token_endpoint' => $endpoint]);
+        $calls = [];
+        self::refused([
+            $issuer . Discovery::AUTHORIZATION_SERVER_WELL_KNOWN_PATH => self::json($meta),
+            $issuer . '/jwks.json' => self::jwks(),
+        ], $calls, $issuer);
         self::assertSame([$issuer . Discovery::AUTHORIZATION_SERVER_WELL_KNOWN_PATH], $calls);
     }
 
@@ -404,7 +466,7 @@ final class DiscoveryTest extends TestCase
         $e = self::refused([
             self::OIDC_URL => self::json(self::metadata(['jwks_uri' => 'http://issuer.example/jwks.json'])),
         ]);
-        self::assertStringContainsString("'jwks_uri' must be an https URL", $e->getMessage());
+        self::assertStringContainsString('"jwks_uri" must be an https URL', $e->getMessage());
     }
 
     /** @return iterable<string, array{string}> */

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.1
+
+Security: a discovery document that arrived as a JSON object always decides, and error messages escape what
+the document names.
+
+- A document whose root is a JSON object that PHP refuses only for its nesting depth, or for a member name
+  starting with NUL, now stops discovery like any other read document; before, the next URL was tried.
+  Invalid JSON and JSON that is not an object still move on to the next URL.
+- Field names read from a document appear in error messages quoted, escaped and cut to 80 characters, like
+  the issuer. Field names in messages are now in double quotes (`"token_endpoint"`), not single quotes.
+- `DiscoveryException` is no longer `final`.
+- Plain http stays limited to `localhost`, `127.0.0.1` and `[::1]`; `127.0.0.1.evil.com` and
+  `[::ffff:127.0.0.1]` are not loopback hosts, and other addresses in 127.0.0.0/8 are deliberately not either.
+
 ## 0.2.0
 
 Security: discovery checks every field of a document it reads, and the whole call has one deadline.
