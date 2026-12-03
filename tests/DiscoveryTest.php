@@ -397,7 +397,7 @@ final class DiscoveryTest extends TestCase
         self::assertSame([self::AS_URL], $calls);
     }
 
-    /** @return iterable<string, array{string, string}> Cc, Cf and Zl characters and their escapes. */
+    /** @return iterable<string, array{string, string}> Cc, Cf, Cn, Co, Zl and Zp characters and their escapes. */
     public static function unsafeCharacters(): iterable
     {
         yield 'DEL' => ["\x7F", '\\u007f'];
@@ -408,6 +408,10 @@ final class DiscoveryTest extends TestCase
         yield 'PARAGRAPH SEPARATOR' => ["\u{2029}", '\\u2029'];
         yield 'LEFT-TO-RIGHT MARK' => ["\u{200E}", '\\u200e'];
         yield 'LANGUAGE TAG' => ["\u{E0001}", '\\udb40\\udc01'];
+        yield 'PRIVATE USE (Co)' => ["\u{E000}", '\\ue000'];
+        yield 'SUPPLEMENTARY PRIVATE USE (Co)' => ["\u{F0000}", '\\udb80\\udc00'];
+        yield 'UNASSIGNED (Cn)' => ["\u{378}", '\\u0378'];
+        yield 'NONCHARACTER (Cn)' => ["\u{FFFF}", '\\uffff'];
     }
 
     /** @dataProvider unsafeCharacters */
