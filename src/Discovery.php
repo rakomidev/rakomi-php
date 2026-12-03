@@ -352,12 +352,17 @@ final class Discovery
      * or for a member name PHP objects cannot hold (one starting with NUL) was still received as
      * an object: that is a DiscoveryException, which stops discovery. Depth and surrogates are
      * found before parsing, so the rest of the body may be malformed. A body that is not valid
-     * UTF-8 is unreadable.
+     * UTF-8 is unreadable, whatever it holds: that is checked first.
      *
      * @throws UnreadableDocument when the body is not JSON or its root is not an object
      */
     private static function decodeObject(string $body, string $what): \stdClass
     {
+        // Invalid UTF-8 is unreadable before anything else, so it falls through even when the
+        // body starts as an object that the scan below would refuse.
+        if (preg_match('//u', $body) !== 1) {
+            throw new UnreadableDocument("The $what is not valid UTF-8.");
+        }
         $object = str_starts_with(ltrim($body, " \t\n\r"), '{');
         $refusal = self::refusal($body);
         if ($refusal !== null) {
@@ -387,8 +392,10 @@ final class Discovery
      */
     private static function refusal(string $body): ?string
     {
-        $unit = static fn (int $at): ?int => preg_match('/\G[0-9A-Fa-f]{4}/', $body, $m, 0, $at) === 1
-            ? (int) hexdec($m[0])
+        // The four hex digits of a \u escape at $at, or null; constant work per escape, so the
+        // whole scan is one linear pass over the body.
+        $unit = static fn (int $at): ?int => $at + 4 <= strlen($body) && strspn($body, '0123456789abcdefABCDEF', $at, 4) === 4
+            ? (int) hexdec(substr($body, $at, 4))
             : null;
         $high = static fn (?int $u): bool => $u !== null && $u >= 0xD800 && $u <= 0xDBFF;
         $low = static fn (?int $u): bool => $u !== null && $u >= 0xDC00 && $u <= 0xDFFF;
@@ -405,6 +412,7 @@ final class Discovery
                         return 'nested too deeply';
                     }
                 } elseif ($c === '}' || $c === ']') {
+                    // Never below 0, so leading closing brackets cannot hide the depth of what follows.
                     $depth = max(0, $depth - 1);
                 }
                 continue;
@@ -437,8 +445,9 @@ final class Discovery
     /**
      * A value for an error message (an issuer, a URL, or a field name read from a document): user
      * information removed, at most DISPLAY_LIMIT characters, quoted and escaped. Every character of
-     * the Unicode categories Cc, Cf, Zl and Zp (DEL, C1 controls, NEL, bidirectional controls,
-     * U+2028, U+2029) is escaped as \uxxxx.
+     * the Unicode categories Cc, Cf, Cn, Co, Zl and Zp (DEL, C1 controls, NEL, bidirectional
+     * controls, code points unassigned in PCRE's Unicode tables, private use, U+2028, U+2029) is
+     * escaped as \uxxxx.
      */
     private static function display(string $value): string
     {
@@ -457,7 +466,7 @@ final class Discovery
         }
         $quoted = (string) json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
         return (string) preg_replace_callback(
-            '/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u',
+            '/[\p{Cc}\p{Cf}\p{Cn}\p{Co}\p{Zl}\p{Zp}]/u',
             // json_encode() gives a non-ASCII character as \uXXXX escapes (a surrogate pair above
             // U+FFFF); DEL is the one ASCII character the pattern matches that it leaves as it is.
             static fn (array $match): string => strlen($match[0]) === 1
