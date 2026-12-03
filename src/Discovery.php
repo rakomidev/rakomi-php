@@ -80,7 +80,7 @@ final class Discovery
      *        answered 200, or throws DiscoveryException, with code 404 when the document
      *        does not exist. It must not follow redirects. Discovery checks the deadline
      *        before and after each call. Defaults to a cURL fetcher without redirects.
-     *        What this fetcher throws (any Exception) is a failed request: the error
+     *        What this fetcher throws (any Throwable, an Error included) is a failed request: the error
      *        discovery raises names only its class and code, never its message, and does
      *        not keep it as the previous exception, so no URL or host it carries is shown.
      * @param float $timeout Seconds allowed for the whole call; must be positive.
@@ -332,7 +332,8 @@ final class Discovery
         } catch (DiscoveryException $e) {
             $code = $e->getCode();
             throw new UnreadableDocument($ownFetcher ? $e->getMessage() : self::fetcherFailure($e), $code);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
+            // \Error too (a TypeError from the fetcher's own code): its message may quote the URL as well.
             throw new UnreadableDocument(self::fetcherFailure($e));
         }
         self::assertBeforeDeadline($deadline, $timeout);
@@ -345,7 +346,7 @@ final class Discovery
         return $body;
     }
 
-    private static function fetcherFailure(\Exception $e): string
+    private static function fetcherFailure(\Throwable $e): string
     {
         $code = $e->getCode();
         if ($e instanceof DiscoveryException && is_int($code) && $code >= 100 && $code <= 599) {

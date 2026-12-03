@@ -570,10 +570,18 @@ final class DiscoveryTest extends TestCase
     /**
      * What a caller's fetcher throws can quote the URL, its authority or its host.
      *
-     * @return iterable<string, array{\Closure(string): \Exception, string}>
+     * @return iterable<string, array{\Closure(string): \Throwable, string}>
      */
     public static function callerFetcherFailures(): iterable
     {
+        yield 'TypeError quoting the URL' => [
+            static fn (string $url): \Throwable => new \TypeError("cannot fetch $url: argument must be of type array"),
+            'the fetcher threw TypeError',
+        ];
+        yield 'Error quoting the URL' => [
+            static fn (string $url): \Throwable => new \Error("call to undefined method on $url"),
+            'the fetcher threw Error',
+        ];
         yield 'DiscoveryException quoting the URL' => [
             static fn (string $url): \Exception => new DiscoveryException("GET $url failed", 0, new \RuntimeException($url)),
             'the fetcher threw Rakomi\\DiscoveryException',
@@ -605,7 +613,7 @@ final class DiscoveryTest extends TestCase
 
     /**
      * @dataProvider callerFetcherFailures
-     * @param \Closure(string): \Exception $failure
+     * @param \Closure(string): \Throwable $failure
      */
     public function testACallerFetcherFailureOnTheDiscoveryUrlsShowsNoUrl(\Closure $failure, string $message): void
     {
@@ -628,7 +636,7 @@ final class DiscoveryTest extends TestCase
 
     /**
      * @dataProvider callerFetcherFailures
-     * @param \Closure(string): \Exception $failure
+     * @param \Closure(string): \Throwable $failure
      */
     public function testACallerFetcherFailureOnTheJwksUriShowsNoUrl(\Closure $failure, string $message): void
     {
