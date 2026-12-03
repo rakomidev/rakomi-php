@@ -392,8 +392,10 @@ final class Discovery
      */
     private static function refusal(string $body): ?string
     {
-        $unit = static fn (int $at): ?int => preg_match('/\G[0-9A-Fa-f]{4}/', $body, $m, 0, $at) === 1
-            ? (int) hexdec($m[0])
+        // The four hex digits of a \u escape at $at, or null; constant work per escape, so the
+        // whole scan is one linear pass over the body.
+        $unit = static fn (int $at): ?int => $at + 4 <= strlen($body) && strspn($body, '0123456789abcdefABCDEF', $at, 4) === 4
+            ? (int) hexdec(substr($body, $at, 4))
             : null;
         $high = static fn (?int $u): bool => $u !== null && $u >= 0xD800 && $u <= 0xDBFF;
         $low = static fn (?int $u): bool => $u !== null && $u >= 0xDC00 && $u <= 0xDFFF;

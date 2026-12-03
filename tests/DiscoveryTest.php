@@ -217,6 +217,32 @@ final class DiscoveryTest extends TestCase
         self::assertSame([self::AS_URL, self::JWKS_URL], $calls);
     }
 
+    /** @return iterable<string, array{string}> */
+    public static function escapeHeavyBodies(): iterable
+    {
+        $fill = static fn (string $unit): string => '{"x":"'
+            . str_repeat($unit, intdiv(Discovery::MAX_BODY_BYTES - 16, strlen($unit))) . '"}';
+        yield 'BMP escapes' => [$fill('\\u0041')];
+        yield 'surrogate pair escapes' => [$fill('\\ud83d\\ude00')];
+        yield 'escapes that are not hex' => [$fill('\\u00zz')];
+        yield 'escaped backslashes' => [$fill('\\\\')];
+        yield 'a high surrogate escape cut short at the end' => [substr($fill('\\u0041'), 0, -2) . '\\ud83d\\ud'];
+    }
+
+    /**
+     * The pre-parse scan is one linear pass: a 1 MiB body made only of escapes is scanned in a
+     * small fraction of the generous bound below (about 30 ms on a laptop).
+     *
+     * @dataProvider escapeHeavyBodies
+     */
+    public function testTheScanOfA1MiBBodyOfEscapesIsLinear(string $body): void
+    {
+        self::assertLessThanOrEqual(Discovery::MAX_BODY_BYTES, strlen($body));
+        $started = hrtime(true);
+        self::refused([self::AS_URL => $body]);
+        self::assertLessThan(2.0, (hrtime(true) - $started) / 1e9);
+    }
+
     public function testAnObjectAtTheDepthLimitIsRead(): void
     {
         $e = self::refused([self::AS_URL => '{"a":' . str_repeat('[', 31) . str_repeat(']', 31) . '}']);
