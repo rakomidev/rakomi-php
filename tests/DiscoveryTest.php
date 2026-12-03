@@ -231,6 +231,32 @@ final class DiscoveryTest extends TestCase
         self::assertSame([self::AS_URL, self::OIDC_URL, self::JWKS_URL], $calls);
     }
 
+    /** @return iterable<string, array{string}> */
+    public static function nonUtf8ObjectsTheScanWouldRefuse(): iterable
+    {
+        yield 'too deep' => ["{\"x\":\"\xFF\",\"a\":" . str_repeat('[', 40) . str_repeat(']', 40) . '}'];
+        yield 'unpaired surrogate escape' => ["{\"x\":\"\xFF\",\"y\":\"\\ud800\"}"];
+        yield 'deep and malformed' => ["{\"x\":\"\xC0\xAF\"," . str_repeat('[', 40)];
+    }
+
+    /**
+     * The UTF-8 check runs before the scan for depth and unpaired surrogates, so a body that is
+     * not UTF-8 is unreadable and falls through even when the scan would stop discovery.
+     *
+     * @dataProvider nonUtf8ObjectsTheScanWouldRefuse
+     */
+    public function testANonUtf8ObjectFallsThroughBeforeTheScan(string $body): void
+    {
+        $calls = [];
+        $result = Discovery::discover(self::ISSUER, self::fetcher([
+            self::AS_URL => $body,
+            self::OIDC_URL => self::json(self::metadata()),
+            self::JWKS_URL => self::jwks(),
+        ], $calls));
+        self::assertSame(self::ISSUER, $result['issuer']);
+        self::assertSame([self::AS_URL, self::OIDC_URL, self::JWKS_URL], $calls);
+    }
+
     /**
      * An object was received, so the document is read: discovery stops and the
      * OpenID Connect document is not requested.

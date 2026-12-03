@@ -352,12 +352,17 @@ final class Discovery
      * or for a member name PHP objects cannot hold (one starting with NUL) was still received as
      * an object: that is a DiscoveryException, which stops discovery. Depth and surrogates are
      * found before parsing, so the rest of the body may be malformed. A body that is not valid
-     * UTF-8 is unreadable.
+     * UTF-8 is unreadable, whatever it holds: that is checked first.
      *
      * @throws UnreadableDocument when the body is not JSON or its root is not an object
      */
     private static function decodeObject(string $body, string $what): \stdClass
     {
+        // Invalid UTF-8 is unreadable before anything else, so it falls through even when the
+        // body starts as an object that the scan below would refuse.
+        if (preg_match('//u', $body) !== 1) {
+            throw new UnreadableDocument("The $what is not valid UTF-8.");
+        }
         $object = str_starts_with(ltrim($body, " \t\n\r"), '{');
         $refusal = self::refusal($body);
         if ($refusal !== null) {
