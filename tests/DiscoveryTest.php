@@ -14,7 +14,16 @@ final class DiscoveryTest extends TestCase
 
     private const AS_URL = self::ISSUER . Discovery::AUTHORIZATION_SERVER_WELL_KNOWN_PATH;
 
-    /** @param array<string, string|DiscoveryException> $responses */
+    private const OIDC_URL = self::ISSUER . Discovery::WELL_KNOWN_PATH;
+
+    private const JWKS_URL = self::ISSUER . '/jwks.json';
+
+    /**
+     * A fetcher answering from $responses; a URL without a response answers 404.
+     *
+     * @param array<string, string|DiscoveryException> $responses
+     * @param list<string> $calls
+     */
     private static function fetcher(array $responses, array &$calls = []): callable
     {
         return static function (string $url) use ($responses, &$calls): string {
@@ -27,45 +36,68 @@ final class DiscoveryTest extends TestCase
         };
     }
 
-    /** @return array<string, mixed> */
-    private static function metadata(array $override = []): array
+    /** @return array<string, mixed> An OpenID Connect discovery document. */
+    private static function metadata(array $override = [], string $issuer = self::ISSUER): array
     {
         return $override + [
-            'issuer' => self::ISSUER,
-            'jwks_uri' => self::ISSUER . '/jwks.json',
-            'token_endpoint' => self::ISSUER . '/token',
+            'issuer' => $issuer,
+            'authorization_endpoint' => $issuer . '/authorize',
+            'token_endpoint' => $issuer . '/token',
+            'userinfo_endpoint' => $issuer . '/userinfo',
+            'jwks_uri' => self::JWKS_URL,
+            'response_types_supported' => ['code'],
+            'subject_types_supported' => ['public'],
+            'id_token_signing_alg_values_supported' => ['RS256'],
+            'resource_indicators_supported' => true,
         ];
+    }
+
+    /** @return array<string, mixed> RFC 8414 metadata: no OpenID-only fields. */
+    private static function asMetadata(array $override = []): array
+    {
+        $meta = self::metadata($override);
+        unset($meta['subject_types_supported'], $meta['id_token_signing_alg_values_supported']);
+        return $meta;
+    }
+
+    private static function json(mixed $value): string
+    {
+        return json_encode($value, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
     }
 
     private static function jwks(): string
     {
-        return json_encode(['keys' => [['kty' => 'EC', 'kid' => 'k1']]], JSON_THROW_ON_ERROR);
+        return self::json(['keys' => [['kty' => 'EC', 'kid' => 'k1']]]);
     }
 
-    /** @param array<string, mixed> $meta */
-    private static function discoverWith(array $meta, ?string $jwks = null, string $issuer = self::ISSUER): array
+    /**
+     * Runs discovery and returns the exception it must throw.
+     *
+     * @param array<string, string|DiscoveryException> $responses
+     * @param list<string> $calls
+     */
+    private static function refused(array $responses, array &$calls = [], string $issuer = self::ISSUER): DiscoveryException
     {
-        return Discovery::discover($issuer, self::fetcher([
-            self::ISSUER . Discovery::WELL_KNOWN_PATH => json_encode($meta, JSON_THROW_ON_ERROR),
-            self::ISSUER . '/jwks.json' => $jwks ?? self::jwks(),
-        ]));
+        try {
+            Discovery::discover($issuer, self::fetcher($responses, $calls));
+        } catch (DiscoveryException $e) {
+            return $e;
+        }
+        self::fail('Discovery succeeded where it must fail.');
     }
 
     public function testReturnsMetadataWithKeySet(): void
     {
         $calls = [];
         $result = Discovery::discover(self::ISSUER, self::fetcher([
-            self::ISSUER . Discovery::WELL_KNOWN_PATH => json_encode(self::metadata(), JSON_THROW_ON_ERROR),
-            self::ISSUER . '/jwks.json' => self::jwks(),
+            self::OIDC_URL => self::json(self::metadata()),
+            self::JWKS_URL => self::jwks(),
         ], $calls));
 
         self::assertSame(self::ISSUER, $result['issuer']);
+        self::assertTrue($result['resource_indicators_supported']);
         self::assertSame('k1', $result['jwks']['keys'][0]['kid']);
-        self::assertSame([
-            self::AS_URL,
-            self::ISSUER . Discovery::WELL_KNOWN_PATH,
-            self::ISSUER . '/jwks.json',
-        ], $calls);
+        self::assertSame([self::AS_URL, self::OIDC_URL, self::JWKS_URL], $calls);
     }
 
     public function testDiscoveryUrlsInsertAndAppendTheWellKnownSegment(): void
@@ -74,14 +106,18 @@ final class DiscoveryTest extends TestCase
             'https://issuer.example/.well-known/oauth-authorization-server/t/tn_x',
             'https://issuer.example/t/tn_x/.well-known/openid-configuration',
         ], Discovery::discoveryUrls('https://issuer.example/t/tn_x'));
-        self::assertSame([
-            'https://issuer.example/.well-known/oauth-authorization-server/t/tn_x',
-            'https://issuer.example/t/tn_x/.well-known/openid-configuration',
-        ], Discovery::discoveryUrls('https://issuer.example/t/tn_x/'));
+        self::assertSame(
+            Discovery::discoveryUrls('https://issuer.example/t/tn_x'),
+            Discovery::discoveryUrls('https://issuer.example/t/tn_x/'),
+        );
         self::assertSame([
             'https://issuer.example:8443/.well-known/oauth-authorization-server',
             'https://issuer.example:8443/.well-known/openid-configuration',
         ], Discovery::discoveryUrls('https://issuer.example:8443'));
+        self::assertSame([
+            'http://[::1]:3001/.well-known/oauth-authorization-server/t/x',
+            'http://[::1]:3001/t/x/.well-known/openid-configuration',
+        ], Discovery::discoveryUrls('http://[::1]:3001/t/x'));
     }
 
     public function testAuthorizationServerMetadataIsUsedFirst(): void
@@ -89,174 +125,366 @@ final class DiscoveryTest extends TestCase
         $calls = [];
         $issuer = self::ISSUER . '/t/tn_x';
         $result = Discovery::discover($issuer, self::fetcher([
-            self::AS_URL . '/t/tn_x' => json_encode(self::metadata(['issuer' => $issuer]), JSON_THROW_ON_ERROR),
-            self::ISSUER . '/jwks.json' => self::jwks(),
+            self::AS_URL . '/t/tn_x' => self::json(self::asMetadata(['issuer' => $issuer])),
+            self::JWKS_URL => self::jwks(),
         ], $calls));
 
         self::assertSame($issuer, $result['issuer']);
-        self::assertSame([self::AS_URL . '/t/tn_x', self::ISSUER . '/jwks.json'], $calls);
+        self::assertSame([self::AS_URL . '/t/tn_x', self::JWKS_URL], $calls);
     }
 
-    public function testFallsBackToOpenIdConfigurationAfterAFailure(): void
+    /** @return iterable<string, array{string|DiscoveryException}> */
+    public static function unreadableDocuments(): iterable
+    {
+        yield 'HTTP 500' => [new DiscoveryException('Unexpected HTTP status 500.', 500)];
+        yield 'redirect' => [new DiscoveryException('Unexpected HTTP status 302.', 302)];
+        yield 'transport failure' => [new DiscoveryException('Request failed.')];
+        yield 'unparseable' => ['<html>'];
+        yield 'array root' => ['[]'];
+        yield 'string root' => ['"issuer"'];
+        yield 'null root' => ['null'];
+        yield 'too deep' => [str_repeat('[', 40) . str_repeat(']', 40)];
+        yield 'too large' => [str_repeat(' ', Discovery::MAX_BODY_BYTES + 1)];
+    }
+
+    /** @dataProvider unreadableDocuments */
+    public function testAnUnreadableAuthorizationServerDocumentFallsThrough(string|DiscoveryException $failure): void
     {
         $calls = [];
         $result = Discovery::discover(self::ISSUER, self::fetcher([
-            self::AS_URL => new DiscoveryException('Unexpected HTTP status 500.', 500),
-            self::ISSUER . Discovery::WELL_KNOWN_PATH => json_encode(self::metadata(), JSON_THROW_ON_ERROR),
-            self::ISSUER . '/jwks.json' => self::jwks(),
+            self::AS_URL => $failure,
+            self::OIDC_URL => self::json(self::metadata()),
+            self::JWKS_URL => self::jwks(),
         ], $calls));
 
         self::assertSame(self::ISSUER, $result['issuer']);
-        self::assertSame(self::ISSUER . Discovery::WELL_KNOWN_PATH, $calls[1]);
+        self::assertSame([self::AS_URL, self::OIDC_URL, self::JWKS_URL], $calls);
     }
 
-    public function testAuthorizationServerMetadataOfAnotherIssuerStopsDiscovery(): void
+    public function testBothDocumentsUnparseable(): void
+    {
+        $e = self::refused([self::AS_URL => '<html>', self::OIDC_URL => 'not json']);
+        self::assertStringContainsString('not valid JSON', $e->getMessage());
+    }
+
+    public function testBothDocumentsNotObjects(): void
     {
         $calls = [];
-        try {
-            Discovery::discover(self::ISSUER, self::fetcher([
-                self::AS_URL => json_encode(self::metadata(['issuer' => 'https://other.example']), JSON_THROW_ON_ERROR),
-                self::ISSUER . Discovery::WELL_KNOWN_PATH => json_encode(self::metadata(), JSON_THROW_ON_ERROR),
-                self::ISSUER . '/jwks.json' => self::jwks(),
-            ], $calls));
-            self::fail('A document of another issuer was accepted.');
-        } catch (DiscoveryException $e) {
-            self::assertStringContainsString('issuer does not match', $e->getMessage());
-        }
+        $e = self::refused([self::AS_URL => '[]', self::OIDC_URL => '[1]'], $calls);
+        self::assertStringContainsString('not a JSON object', $e->getMessage());
+        self::assertSame([self::AS_URL, self::OIDC_URL], $calls);
+    }
+
+    public function testAnEmptyObjectIsReadAndStopsDiscovery(): void
+    {
+        $calls = [];
+        $e = self::refused([self::AS_URL => '{}', self::OIDC_URL => self::json(self::metadata())], $calls);
+        self::assertStringContainsString("missing 'issuer'", $e->getMessage());
         self::assertSame([self::AS_URL], $calls);
     }
 
-    public function testAuthorizationServerMetadataIssuerIsComparedExactly(): void
+    /** @return iterable<string, array{array<string, mixed>, string}> */
+    public static function badAuthorizationServerDocuments(): iterable
     {
-        $this->expectException(DiscoveryException::class);
-        $this->expectExceptionMessage('issuer does not match');
-        Discovery::discover(self::ISSUER, self::fetcher([
-            self::AS_URL => json_encode(self::metadata(['issuer' => self::ISSUER . '/']), JSON_THROW_ON_ERROR),
-        ]));
+        yield 'missing token_endpoint' => [['token_endpoint' => null], "missing 'token_endpoint'"];
+        yield 'missing authorization_endpoint' => [['authorization_endpoint' => null], "missing 'authorization_endpoint'"];
+        yield 'missing response_types_supported' => [['response_types_supported' => null], "missing 'response_types_supported'"];
+        yield 'empty jwks_uri' => [['jwks_uri' => ''], "missing 'jwks_uri'"];
+        yield 'empty response types' => [['response_types_supported' => []], "missing 'response_types_supported'"];
+        yield 'response types a string' => [['response_types_supported' => 'code'], "'response_types_supported' is not an array of strings"];
+        yield 'scopes holding a number' => [['scopes_supported' => ['openid', 1]], "'scopes_supported' is not an array of strings"];
+        yield 'scopes an object' => [['scopes_supported' => ['a' => 'openid']], "'scopes_supported' is not an array of strings"];
+        yield 'claims null' => [['claims_supported' => 'null'], "'claims_supported' is not an array of strings"];
+        yield 'jwks_uri a number' => [['jwks_uri' => 1], "'jwks_uri' must be an https URL"];
+        yield 'token endpoint over http' => [['token_endpoint' => 'http://issuer.example/token'], "'token_endpoint' must be an https URL"];
+        yield 'userinfo over http' => [['userinfo_endpoint' => 'http://issuer.example/userinfo'], "'userinfo_endpoint' must be an https URL"];
+        yield 'revocation over http' => [['revocation_endpoint' => 'http://issuer.example/revoke'], "'revocation_endpoint' must be an https URL"];
+        yield 'end session over http' => [['end_session_endpoint' => 'http://issuer.example/logout'], "'end_session_endpoint' must be an https URL"];
+        yield 'any endpoint over http' => [['pushed_authorization_request_endpoint' => 'http://issuer.example/par'], "'pushed_authorization_request_endpoint' must be an https URL"];
+        yield 'endpoint null' => [['registration_endpoint' => 'null'], "'registration_endpoint' must be an https URL"];
+        yield 'loopback endpoint under an https issuer' => [['token_endpoint' => 'http://localhost:3001/token'], "'token_endpoint' must be an https URL"];
+        yield 'endpoint without host' => [['token_endpoint' => 'https:///token'], "'token_endpoint' must be an https URL"];
+        yield 'endpoint with a space' => [['token_endpoint' => 'https://issuer.example/a b'], "'token_endpoint' must be an https URL"];
     }
 
-    public function testNoDocumentFound(): void
+    /**
+     * A document that is a JSON object is read: any failed check stops discovery,
+     * the OpenID Connect document is not requested.
+     *
+     * @dataProvider badAuthorizationServerDocuments
+     * @param array<string, mixed> $override
+     */
+    public function testABadAuthorizationServerDocumentStopsDiscovery(array $override, string $message): void
     {
-        $this->expectException(DiscoveryException::class);
-        $this->expectExceptionMessage('No discovery document');
-        Discovery::discover(self::ISSUER, self::fetcher([]));
+        $meta = self::asMetadata();
+        foreach ($override as $field => $value) {
+            if ($value === null) {
+                unset($meta[$field]);
+            } else {
+                $meta[$field] = $value === 'null' ? null : $value;
+            }
+        }
+        $calls = [];
+        $e = self::refused([
+            self::AS_URL => self::json($meta),
+            self::OIDC_URL => self::json(self::metadata()),
+            self::JWKS_URL => self::jwks(),
+        ], $calls);
+        self::assertStringContainsString($message, $e->getMessage());
+        self::assertSame([self::AS_URL], $calls);
     }
 
-    public function testReportsTheLastFailureOtherThanNotFound(): void
+    public function testUserInformationInADocumentUrlIsRefusedAndNotEchoed(): void
     {
-        $this->expectException(DiscoveryException::class);
-        $this->expectExceptionMessage('status 503');
-        Discovery::discover(self::ISSUER, self::fetcher([
-            self::AS_URL => new DiscoveryException('Unexpected HTTP status 503.', 503),
-        ]));
+        $e = self::refused([
+            self::AS_URL => self::json(self::asMetadata(['token_endpoint' => 'https://user:s3cret@issuer.example/token'])),
+        ]);
+        self::assertStringContainsString("'token_endpoint' must not carry user information", $e->getMessage());
+        self::assertStringNotContainsString('s3cret', $e->getMessage());
+        self::assertStringNotContainsString('user', str_replace('user information', '', $e->getMessage()));
     }
 
-    public function testRejectsNonHttpsIssuer(): void
+    /** @return iterable<string, array{string}> */
+    public static function openIdOnlyFields(): iterable
     {
-        $this->expectException(DiscoveryException::class);
-        Discovery::discover('http://issuer.example', self::fetcher([]));
+        yield 'subject_types_supported' => ['subject_types_supported'];
+        yield 'id_token_signing_alg_values_supported' => ['id_token_signing_alg_values_supported'];
     }
 
-    public function testRejectsIssuerWithQuery(): void
+    /** @dataProvider openIdOnlyFields */
+    public function testAnOpenIdConnectDocumentNeedsItsOwnFields(string $field): void
     {
-        $this->expectException(DiscoveryException::class);
-        Discovery::discover(self::ISSUER . '?a=b', self::fetcher([]));
+        $meta = self::metadata();
+        unset($meta[$field]);
+        $e = self::refused([self::OIDC_URL => self::json($meta), self::JWKS_URL => self::jwks()]);
+        self::assertStringContainsString("missing '$field'", $e->getMessage());
     }
 
-    public function testRejectsIssuerMismatch(): void
+    /** @return iterable<string, array{string, string}> */
+    public static function otherIssuers(): iterable
     {
-        $this->expectException(DiscoveryException::class);
-        $this->expectExceptionMessage('issuer does not match');
-        self::discoverWith(self::metadata(['issuer' => 'https://other.example']));
+        yield 'another host' => [self::ISSUER, 'https://other.example'];
+        yield 'the platform issuer' => [self::ISSUER . '/t/tn_x', self::ISSUER];
+        yield 'document adds a trailing slash' => [self::ISSUER, self::ISSUER . '/'];
+        yield 'document drops a trailing slash' => [self::ISSUER . '/t/tn_x/', self::ISSUER . '/t/tn_x'];
+        yield 'case differs' => [self::ISSUER, 'https://ISSUER.example'];
     }
 
-    public function testIssuerWithTrailingSlashDoesNotMatchIssuerWithout(): void
+    /** @dataProvider otherIssuers */
+    public function testADocumentOfAnotherIssuerStopsDiscovery(string $issuer, string $named): void
     {
-        $this->expectException(DiscoveryException::class);
-        $this->expectExceptionMessage('issuer does not match');
-        self::discoverWith(self::metadata(), null, self::ISSUER . '/');
+        $urls = Discovery::discoveryUrls($issuer);
+        $calls = [];
+        $e = self::refused([
+            $urls[0] => self::json(self::asMetadata(['issuer' => $named])),
+            $urls[1] => self::json(self::metadata([], $issuer)),
+            self::JWKS_URL => self::jwks(),
+        ], $calls, $issuer);
+        self::assertStringContainsString('does not match the requested issuer', $e->getMessage());
+        self::assertSame([$urls[0]], $calls);
     }
 
-    public function testIssuerWithoutTrailingSlashDoesNotMatchIssuerWith(): void
+    public function testTheIssuerIsCheckedBeforeAnyOtherField(): void
     {
-        $this->expectException(DiscoveryException::class);
-        $this->expectExceptionMessage('issuer does not match');
-        self::discoverWith(self::metadata(['issuer' => self::ISSUER . '/']));
+        $e = self::refused([self::AS_URL => self::json(['issuer' => 'https://other.example', 'jwks_uri' => 1])]);
+        self::assertStringContainsString('does not match', $e->getMessage());
+    }
+
+    public function testANonStringIssuerStopsDiscovery(): void
+    {
+        $calls = [];
+        $e = self::refused([self::AS_URL => self::json(self::asMetadata(['issuer' => ['x']])), self::OIDC_URL => self::json(self::metadata())], $calls);
+        self::assertStringContainsString("'issuer' is not a string", $e->getMessage());
+        self::assertSame([self::AS_URL], $calls);
     }
 
     public function testIssuerWithTrailingSlashMatchesTheSameIssuer(): void
     {
-        $calls = [];
         $issuer = self::ISSUER . '/t/tenant/';
         $result = Discovery::discover($issuer, self::fetcher([
-            self::ISSUER . '/t/tenant' . Discovery::WELL_KNOWN_PATH
-                => json_encode(self::metadata(['issuer' => $issuer]), JSON_THROW_ON_ERROR),
-            self::ISSUER . '/jwks.json' => self::jwks(),
-        ], $calls));
-
+            self::ISSUER . '/t/tenant' . Discovery::WELL_KNOWN_PATH => self::json(self::metadata(['issuer' => $issuer])),
+            self::JWKS_URL => self::jwks(),
+        ]));
         self::assertSame($issuer, $result['issuer']);
-        self::assertSame(self::ISSUER . '/t/tenant' . Discovery::WELL_KNOWN_PATH, $calls[1]);
+    }
+
+    public function testTheMismatchMessageTruncatesTheIssuerAndDropsUserInformation(): void
+    {
+        $named = 'https://user:s3cret@other.example/' . str_repeat('a', 200);
+        $e = self::refused([self::AS_URL => self::json(self::asMetadata(['issuer' => $named]))]);
+        self::assertStringNotContainsString('s3cret', $e->getMessage());
+        self::assertStringNotContainsString(str_repeat('a', 80), $e->getMessage());
+        self::assertStringContainsString('"https://other.example/' . str_repeat('a', 58) . '…"', $e->getMessage());
+    }
+
+    public function testNoDocumentFound(): void
+    {
+        $calls = [];
+        $e = self::refused([], $calls);
+        self::assertStringContainsString('No discovery document', $e->getMessage());
+        self::assertSame([self::AS_URL, self::OIDC_URL], $calls);
+    }
+
+    public function testReportsTheLastFailureOtherThanNotFound(): void
+    {
+        $e = self::refused([self::AS_URL => new DiscoveryException('Unexpected HTTP status 503.', 503)]);
+        self::assertStringContainsString('status 503', $e->getMessage());
     }
 
     /** @return iterable<string, array{string}> */
-    public static function requiredFields(): iterable
+    public static function badIssuers(): iterable
     {
-        foreach (['issuer', 'jwks_uri', 'token_endpoint'] as $f) {
-            yield $f => [$f];
-        }
+        yield 'http' => ['http://issuer.example'];
+        yield 'ftp' => ['ftp://issuer.example'];
+        yield 'no scheme' => ['issuer.example'];
+        yield 'empty' => [''];
+        yield 'no host' => ['https://'];
+        yield 'only a port' => ['https://:443'];
+        yield 'query' => ['https://issuer.example?a=b'];
+        yield 'fragment' => ['https://issuer.example#f'];
+        yield 'user information' => ['https://u:p@issuer.example'];
+        yield 'space' => ['https://issuer.example/a b'];
+        yield 'backslash' => ['https://issuer.example\\@other.example'];
+        yield 'localhost with a trailing dot' => ['http://localhost.:3001'];
+        yield 'bare IPv6 loopback' => ['http://::1/t/x'];
+        yield 'long IPv6 loopback' => ['http://[0:0:0:0:0:0:0:1]:3001'];
+        yield 'another loopback address' => ['http://127.0.0.2:3001'];
+        yield 'a host that looks local' => ['http://localhost.example.com'];
+        yield 'user information before localhost' => ['http://localhost@example.com'];
     }
 
-    /** @dataProvider requiredFields */
-    public function testRejectsMissingRequiredField(string $field): void
+    /** @dataProvider badIssuers */
+    public function testRefusesABadIssuerBeforeAnyRequest(string $issuer): void
     {
-        $meta = self::metadata();
-        unset($meta[$field]);
-        $this->expectException(DiscoveryException::class);
-        $this->expectExceptionMessage("'$field'");
-        self::discoverWith($meta);
+        $calls = [];
+        try {
+            Discovery::discover($issuer, self::fetcher([], $calls));
+            self::fail('A bad issuer was accepted.');
+        } catch (DiscoveryException $e) {
+            self::assertStringNotContainsString('p@', $e->getMessage());
+        }
+        self::assertSame([], $calls);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function loopbackIssuers(): iterable
+    {
+        yield 'localhost' => ['http://localhost:3001'];
+        yield 'LOCALHOST' => ['http://LOCALHOST:3001'];
+        yield '127.0.0.1' => ['http://127.0.0.1:3001'];
+        yield '[::1]' => ['http://[::1]:3001'];
+    }
+
+    /** @dataProvider loopbackIssuers */
+    public function testAcceptsPlainHttpForALoopbackIssuer(string $base): void
+    {
+        $issuer = $base . '/t/tn_x';
+        $urls = Discovery::discoveryUrls($issuer);
+        $result = Discovery::discover($issuer, self::fetcher([
+            $urls[1] => self::json(self::metadata(['jwks_uri' => $base . '/jwks.json'], $issuer)),
+            $base . '/jwks.json' => self::jwks(),
+        ]));
+        self::assertSame($issuer, $result['issuer']);
+    }
+
+    public function testALoopbackIssuerAcceptsHttpOnlyOnLoopbackHosts(): void
+    {
+        $issuer = 'http://localhost:3001';
+        $meta = self::metadata(['jwks_uri' => $issuer . '/jwks.json'], $issuer);
+        unset($meta['subject_types_supported'], $meta['id_token_signing_alg_values_supported']);
+        $meta['token_endpoint'] = 'http://issuer.example/token';
+        $calls = [];
+        $e = self::refused([$issuer . Discovery::AUTHORIZATION_SERVER_WELL_KNOWN_PATH => self::json($meta)], $calls, $issuer);
+        self::assertStringContainsString("'token_endpoint' must be an https URL", $e->getMessage());
+        self::assertSame([$issuer . Discovery::AUTHORIZATION_SERVER_WELL_KNOWN_PATH], $calls);
     }
 
     public function testRejectsNonHttpsJwksUri(): void
     {
-        $this->expectException(DiscoveryException::class);
-        self::discoverWith(self::metadata(['jwks_uri' => 'http://issuer.example/jwks.json']));
+        $e = self::refused([
+            self::OIDC_URL => self::json(self::metadata(['jwks_uri' => 'http://issuer.example/jwks.json'])),
+        ]);
+        self::assertStringContainsString("'jwks_uri' must be an https URL", $e->getMessage());
     }
 
-    public function testRejectsEmptyKeySet(): void
+    /** @return iterable<string, array{string}> */
+    public static function badKeySets(): iterable
     {
-        $this->expectException(DiscoveryException::class);
-        self::discoverWith(self::metadata(), '{"keys":[]}');
+        yield 'empty keys' => ['{"keys":[]}'];
+        yield 'no keys' => ['{}'];
+        yield 'keys not an array' => ['{"keys":"x"}'];
+        yield 'key not an object' => ['{"keys":[1]}'];
+        yield 'not json' => ['not json'];
+        yield 'array root' => ['[]'];
     }
 
-    public function testRejectsInvalidJson(): void
+    /** @dataProvider badKeySets */
+    public function testRejectsABadKeySet(string $jwks): void
     {
         $this->expectException(DiscoveryException::class);
-        self::discoverWith(self::metadata(), 'not json');
+        Discovery::discover(self::ISSUER, self::fetcher([
+            self::OIDC_URL => self::json(self::metadata()),
+            self::JWKS_URL => $jwks,
+        ]));
     }
 
-    public function testRejectsNonObjectDocument(): void
+    public function testTheDeadlineStopsDiscoveryInsteadOfFallingThrough(): void
     {
-        $this->expectException(DiscoveryException::class);
-        Discovery::discover(self::ISSUER, static fn (): string => '[]');
+        $calls = [];
+        $slow = static function (string $url) use (&$calls): string {
+            $calls[] = $url;
+            usleep(60_000);
+            throw new DiscoveryException('Request timed out.');
+        };
+        try {
+            Discovery::discover(self::ISSUER, $slow, 0.05);
+            self::fail('Discovery finished after its deadline.');
+        } catch (DiscoveryException $e) {
+            self::assertStringContainsString('did not finish within 0.05 seconds', $e->getMessage());
+        }
+        self::assertSame([self::AS_URL], $calls);
     }
 
-    public function testRejectsOversizedBody(): void
+    public function testTheDeadlineCoversTheKeySet(): void
     {
+        $fetcher = static function (string $url): string {
+            if ($url === self::JWKS_URL) {
+                usleep(60_000);
+                return self::jwks();
+            }
+            return $url === self::OIDC_URL ? self::json(self::metadata()) : throw new DiscoveryException('nf', 404);
+        };
         $this->expectException(DiscoveryException::class);
-        Discovery::discover(self::ISSUER, static fn (): string => str_repeat('a', Discovery::MAX_BODY_BYTES + 1));
+        $this->expectExceptionMessage('did not finish within');
+        Discovery::discover(self::ISSUER, $fetcher, 0.05);
     }
 
-    public function testFetcherErrorPropagates(): void
+    public function testRefusesANonPositiveTimeout(): void
     {
         $this->expectException(DiscoveryException::class);
-        Discovery::discover(self::ISSUER, static function (string $url): string {
-            throw new DiscoveryException('Request failed.');
-        });
+        Discovery::discover(self::ISSUER, self::fetcher([]), 0.0);
+    }
+
+    public function testAppendChunkStopsAtTheCap(): void
+    {
+        $body = '';
+        self::assertSame(3, Discovery::appendChunk($body, 'abc'));
+        $big = str_repeat('a', Discovery::MAX_BODY_BYTES - 3);
+        self::assertSame(strlen($big), Discovery::appendChunk($body, $big));
+        self::assertSame(Discovery::MAX_BODY_BYTES, strlen($body));
+        self::assertSame(0, Discovery::appendChunk($body, 'x'));
+        self::assertSame(Discovery::MAX_BODY_BYTES, strlen($body));
     }
 
     public function testDefaultFetcherRefusesHttp(): void
     {
         $this->expectException(DiscoveryException::class);
         Discovery::fetch('http://issuer.example/x');
+    }
+
+    public function testDefaultFetcherRefusesHttpOnLoopbackUnlessAllowed(): void
+    {
+        $this->expectException(DiscoveryException::class);
+        Discovery::fetch('http://127.0.0.1:1/x');
     }
 }

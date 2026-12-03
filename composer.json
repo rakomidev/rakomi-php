@@ -1,6 +1,6 @@
 {
     "name": "rakomi/sdk",
-    "description": "PHP SDK for Rakomi, EU-native authentication as a service: OpenID Connect discovery and JWKS retrieval.",
+    "description": "PHP SDK for Rakomi, EU-native authentication as a service: authorization server metadata (RFC 8414, OpenID Connect) discovery and JWKS retrieval.",
     "type": "library",
     "license": "MIT",
     "homepage": "https://rakomi.com",

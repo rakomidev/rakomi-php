@@ -7,7 +7,7 @@ namespace Rakomi;
 /**
  * Authorization server metadata discovery for a Rakomi issuer.
  *
- * Fetches the issuer's metadata from the first of these that exists:
+ * Fetches the issuer's metadata from the first of these that can be fetched and read:
  *
  * 1. OAuth 2.0 Authorization Server Metadata (RFC 8414 section 3.1), with the
  *    well-known segment inserted between the host and the issuer's path:
@@ -15,115 +15,180 @@ namespace Rakomi;
  * 2. OpenID Connect Discovery 1.0 section 4, with the well-known segment appended:
  *    `https://host/t/x/.well-known/openid-configuration`.
  *
- * A document that cannot be fetched or read moves on to the next form; a document
- * that is read is used only if it names exactly the issuer that was asked for, and
- * otherwise discovery stops. Then the document's `jwks_uri` is fetched. Everything
- * goes over HTTPS only. Returns the metadata with the key set under `jwks`.
+ * A document that cannot be fetched or read (any failure of the request, a status
+ * other than 200, more than 1 MiB, invalid JSON, or JSON that is not an object)
+ * moves on to the next form. A document that is read (a JSON object) must pass every
+ * check, or discovery stops without trying the next form: it must name exactly the
+ * issuer that was asked for, carry the required fields, and its known fields must
+ * have the right types. Then the document's `jwks_uri` is fetched.
+ *
+ * Everything goes over HTTPS; plain http is accepted only for an issuer on
+ * `localhost`, `127.0.0.1` or `[::1]`, and then only for URLs on one of those hosts.
+ * The whole call has one deadline. Returns the metadata with the key set under `jwks`.
  */
 final class Discovery
 {
     public const WELL_KNOWN_PATH = '/.well-known/openid-configuration';
     public const AUTHORIZATION_SERVER_WELL_KNOWN_PATH = '/.well-known/oauth-authorization-server';
-    public const TIMEOUT_SECONDS = 5;
+
+    /** Seconds allowed for the whole discovery call, all requests together. */
+    public const TIMEOUT_SECONDS = 10;
+
+    /** Largest response body read, in bytes. */
     public const MAX_BODY_BYTES = 1048576;
 
-    private const REQUIRED_FIELDS = ['issuer', 'jwks_uri', 'token_endpoint'];
-    private const URL_FIELDS = ['jwks_uri', 'token_endpoint', 'authorization_endpoint'];
+    /** Longest issuer or URL value shown in an error message, in characters. */
+    private const DISPLAY_LIMIT = 80;
+
+    private const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
+
+    /** Fields every discovery document must carry. */
+    private const REQUIRED_FIELDS = [
+        'issuer',
+        'authorization_endpoint',
+        'token_endpoint',
+        'jwks_uri',
+        'response_types_supported',
+    ];
+
+    /** Fields an OpenID Connect discovery document must carry as well. */
+    private const REQUIRED_OPENID_FIELDS = [
+        'subject_types_supported',
+        'id_token_signing_alg_values_supported',
+    ];
+
+    /** Fields that, when present, must be arrays of strings. */
+    private const STRING_ARRAY_FIELDS = [
+        'response_types_supported',
+        'subject_types_supported',
+        'id_token_signing_alg_values_supported',
+        'scopes_supported',
+        'grant_types_supported',
+        'response_modes_supported',
+        'token_endpoint_auth_methods_supported',
+        'code_challenge_methods_supported',
+        'claims_supported',
+    ];
 
     /**
-     * @param string $issuer Issuer identifier, an https URL without query or fragment.
-     * @param (callable(string): string)|null $fetcher Returns the body of an https GET
-     *        or throws DiscoveryException, with code 404 when the document does not exist.
-     *        Defaults to a cURL fetcher without redirects.
+     * @param string $issuer Issuer identifier: an https URL without user information,
+     *        query or fragment (http only on localhost, 127.0.0.1 or [::1]).
+     * @param (callable(string): string)|null $fetcher Returns the body of a GET that
+     *        answered 200, or throws DiscoveryException, with code 404 when the document
+     *        does not exist. It must not follow redirects. Discovery checks the deadline
+     *        before and after each call. Defaults to a cURL fetcher without redirects.
+     * @param float $timeout Seconds allowed for the whole call; must be positive.
      * @return array<string, mixed> Discovery metadata plus the key set under `jwks`.
      * @throws DiscoveryException
      */
-    public static function discover(string $issuer, ?callable $fetcher = null): array
+    public static function discover(string $issuer, ?callable $fetcher = null, float $timeout = self::TIMEOUT_SECONDS): array
     {
-        self::validateIssuer($issuer);
-        $fetcher ??= [self::class, 'fetch'];
+        $loopback = self::validateIssuer($issuer);
+        if (!($timeout > 0) || is_infinite($timeout)) {
+            throw new DiscoveryException('The timeout must be a positive number of seconds.');
+        }
+        $deadline = self::now() + $timeout;
+        $fetcher ??= static fn (string $url): string => self::fetch($url, $deadline - self::now(), $loopback);
 
         $metadata = null;
         $lastError = null;
-        foreach (self::discoveryUrls($issuer) as $url) {
+        foreach (self::discoveryUrls($issuer) as $index => $url) {
             try {
-                $metadata = self::decode(self::get($fetcher, $url), 'discovery document');
-                break;
+                $document = self::decodeObject(self::get($fetcher, $url, $deadline, $timeout), 'discovery document');
             } catch (DiscoveryException $e) {
+                self::assertBeforeDeadline($deadline, $timeout);
                 if ($e->getCode() !== 404) {
                     $lastError = $e;
                 }
+                continue;
             }
+            self::checkMetadata($document, $issuer, $index === 1, $loopback);
+            $metadata = $document;
+            break;
         }
         if ($metadata === null) {
             throw $lastError ?? new DiscoveryException('No discovery document was found for the issuer.');
         }
 
-        foreach (self::REQUIRED_FIELDS as $field) {
-            if (!isset($metadata[$field]) || !is_string($metadata[$field]) || $metadata[$field] === '') {
-                throw new DiscoveryException("Discovery document is missing '$field'.");
-            }
-        }
-        if ($metadata['issuer'] !== $issuer) {
-            throw new DiscoveryException('Discovery document issuer does not match the requested issuer.');
-        }
-        foreach (self::URL_FIELDS as $field) {
-            if (isset($metadata[$field])) {
-                self::assertHttps($metadata[$field], $field);
-            }
+        $jwks = self::decodeObject(self::get($fetcher, $metadata->jwks_uri, $deadline, $timeout), 'key set');
+        if (
+            !isset($jwks->keys)
+            || !is_array($jwks->keys)
+            || $jwks->keys === []
+            || array_filter($jwks->keys, static fn ($key): bool => !$key instanceof \stdClass) !== []
+        ) {
+            throw new DiscoveryException("Key set is missing a non-empty 'keys' array of objects.");
         }
 
-        $jwks = self::decode(self::get($fetcher, $metadata['jwks_uri']), 'key set');
-        if (!isset($jwks['keys']) || !is_array($jwks['keys']) || $jwks['keys'] === [] || !array_is_list($jwks['keys'])) {
-            throw new DiscoveryException("Key set is missing a non-empty 'keys' array.");
-        }
-
-        $metadata['jwks'] = $jwks;
-        return $metadata;
+        $result = self::toArray($metadata);
+        $result['jwks'] = self::toArray($jwks);
+        return $result;
     }
 
     /**
      * The discovery document URLs of an issuer, in the order they are tried.
      *
      * @return list<string>
+     * @throws DiscoveryException
      */
     public static function discoveryUrls(string $issuer): array
     {
         self::validateIssuer($issuer);
-        $base = rtrim($issuer, '/');
-        $path = rtrim((string) (parse_url($issuer, PHP_URL_PATH) ?? ''), '/');
-        $origin = substr($base, 0, strlen($base) - strlen($path));
+        $start = strpos($issuer, '://') + 3;
+        $originLength = $start + strcspn($issuer, '/', $start);
+        $origin = substr($issuer, 0, $originLength);
+        $path = rtrim(substr($issuer, $originLength), '/');
         return [
             $origin . self::AUTHORIZATION_SERVER_WELL_KNOWN_PATH . $path,
-            $base . self::WELL_KNOWN_PATH,
+            $origin . $path . self::WELL_KNOWN_PATH,
         ];
     }
 
-    /** @internal Default fetcher: HTTPS GET without redirects, bounded time and size. */
-    public static function fetch(string $url): string
+    /**
+     * @internal Default fetcher: GET without redirects, bounded time and size.
+     * Plain http only when $allowLoopbackHttp is set and the host is a loopback literal.
+     */
+    public static function fetch(string $url, float $timeoutSeconds = self::TIMEOUT_SECONDS, bool $allowLoopbackHttp = false): string
     {
-        self::assertHttps($url, 'url');
+        $http = self::checkUrl($url, 'url', $allowLoopbackHttp)['scheme'] === 'http';
+        $milliseconds = (int) ceil($timeoutSeconds * 1000);
+        if ($milliseconds < 1) {
+            throw new DiscoveryException('Request timed out.');
+        }
         $ch = curl_init($url);
         if ($ch === false) {
             throw new DiscoveryException('Could not initialise the HTTP client.');
         }
+        $body = '';
+        $tooLarge = false;
         curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
             CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_CONNECTTIMEOUT => self::TIMEOUT_SECONDS,
-            CURLOPT_TIMEOUT => self::TIMEOUT_SECONDS,
-            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+            CURLOPT_MAXREDIRS => 0,
+            CURLOPT_CONNECTTIMEOUT_MS => $milliseconds,
+            CURLOPT_TIMEOUT_MS => $milliseconds,
+            CURLOPT_PROTOCOLS => $http ? CURLPROTO_HTTP : CURLPROTO_HTTPS,
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_HTTPHEADER => ['Accept: application/json'],
             CURLOPT_MAXFILESIZE => self::MAX_BODY_BYTES,
+            CURLOPT_WRITEFUNCTION => static function ($handle, string $chunk) use (&$body, &$tooLarge): int {
+                $written = self::appendChunk($body, $chunk);
+                $tooLarge = $written !== strlen($chunk);
+                return $written;
+            },
         ]);
-        $body = curl_exec($ch);
+        $ok = curl_exec($ch);
+        $errno = curl_errno($ch);
         $status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        $failed = $body === false;
-        curl_close($ch);
+        unset($ch);
 
-        if ($failed || !is_string($body)) {
+        if ($tooLarge || $errno === CURLE_FILESIZE_EXCEEDED) {
+            throw new DiscoveryException('Response is larger than ' . self::MAX_BODY_BYTES . ' bytes.');
+        }
+        if ($errno === CURLE_OPERATION_TIMEDOUT) {
+            throw new DiscoveryException('Request timed out.');
+        }
+        if ($ok === false || $errno !== 0) {
             throw new DiscoveryException('Request failed.');
         }
         if ($status !== 200) {
@@ -133,53 +198,172 @@ final class Discovery
     }
 
     /**
-     * The issuer is used exactly as given: `https://host/t/x` and `https://host/t/x/`
-     * are different issuers (OpenID Connect Discovery 1.0 section 4.3, RFC 8414 section 3.3).
+     * @internal Appends a received chunk unless the body would exceed MAX_BODY_BYTES.
+     * Returns the number of bytes taken: strlen($chunk), or 0 to make cURL abort.
      */
-    private static function validateIssuer(string $issuer): void
+    public static function appendChunk(string &$body, string $chunk): int
     {
-        self::assertHttps($issuer, 'issuer');
-        $parts = parse_url($issuer);
-        if ($parts === false || isset($parts['query']) || isset($parts['fragment'])) {
-            throw new DiscoveryException('Issuer must not contain a query or fragment.');
+        if (strlen($body) + strlen($chunk) > self::MAX_BODY_BYTES) {
+            return 0;
         }
+        $body .= $chunk;
+        return strlen($chunk);
     }
 
-    private static function assertHttps(mixed $url, string $name): void
+    /**
+     * The issuer is used exactly as given: `https://host/t/x` and `https://host/t/x/`
+     * are different issuers (OpenID Connect Discovery 1.0 section 4.3, RFC 8414 section 3.3).
+     * Returns whether the issuer's host is a loopback literal.
+     */
+    private static function validateIssuer(string $issuer): bool
     {
-        $parts = is_string($url) ? parse_url($url) : false;
-        if (
-            $parts === false
-            || strtolower($parts['scheme'] ?? '') !== 'https'
-            || ($parts['host'] ?? '') === ''
-            || isset($parts['user'])
-            || isset($parts['pass'])
-        ) {
-            throw new DiscoveryException("'$name' must be an https URL.");
+        $parts = self::checkUrl($issuer, 'issuer', true);
+        if (strpbrk($issuer, '?#') !== false) {
+            throw new DiscoveryException('Issuer must not contain a query or fragment.');
+        }
+        return $parts['loopback'];
+    }
+
+    /**
+     * Checks a URL on its text: https (http only for a loopback host when allowed),
+     * a host, no user information, no whitespace or control characters.
+     *
+     * @return array{scheme: string, loopback: bool}
+     */
+    private static function checkUrl(mixed $url, string $name, bool $allowLoopbackHttp): array
+    {
+        $insecure = new DiscoveryException(
+            "'$name' must be an https URL (http only for localhost, 127.0.0.1 or [::1])."
+        );
+        if (!is_string($url) || $url === '' || preg_match('/(*UCP)[\s\p{Cc}]/u', $url) !== 0) {
+            throw $insecure;
+        }
+        if (stripos($url, 'https://') === 0) {
+            $scheme = 'https';
+        } elseif (stripos($url, 'http://') === 0) {
+            $scheme = 'http';
+        } else {
+            throw $insecure;
+        }
+        $start = strlen($scheme) + 3;
+        $authority = substr($url, $start, strcspn($url, '/?#', $start));
+        if (str_contains($authority, '@')) {
+            throw new DiscoveryException("'$name' must not carry user information.");
+        }
+        $host = (string) preg_replace('/:[0-9]+$/', '', $authority);
+        if ($host === '' || str_contains($authority, '\\')) {
+            throw $insecure;
+        }
+        $loopback = in_array(strtolower($host), self::LOOPBACK_HOSTS, true);
+        if ($scheme === 'http' && !($allowLoopbackHttp && $loopback)) {
+            throw $insecure;
+        }
+        $parsed = parse_url($url);
+        if ($parsed === false || ($parsed['host'] ?? '') === '') {
+            throw $insecure;
+        }
+        return ['scheme' => $scheme, 'loopback' => $loopback];
+    }
+
+    private static function checkMetadata(\stdClass $document, string $issuer, bool $openIdConfiguration, bool $loopback): void
+    {
+        if (!property_exists($document, 'issuer')) {
+            throw new DiscoveryException("Discovery document is missing 'issuer'.");
+        }
+        if (!is_string($document->issuer)) {
+            throw new DiscoveryException("Discovery document field 'issuer' is not a string.");
+        }
+        if ($document->issuer !== $issuer) {
+            throw new DiscoveryException(sprintf(
+                'Discovery document issuer %s does not match the requested issuer %s.',
+                self::display($document->issuer),
+                self::display($issuer),
+            ));
+        }
+
+        $required = $openIdConfiguration
+            ? array_merge(self::REQUIRED_FIELDS, self::REQUIRED_OPENID_FIELDS)
+            : self::REQUIRED_FIELDS;
+        foreach ($required as $field) {
+            if (!property_exists($document, $field) || $document->{$field} === '' || $document->{$field} === []) {
+                throw new DiscoveryException("Discovery document is missing '$field'.");
+            }
+        }
+
+        foreach (get_object_vars($document) as $field => $value) {
+            $field = (string) $field;
+            if ($field === 'jwks_uri' || str_ends_with($field, '_endpoint')) {
+                self::checkUrl($value, $field, $loopback);
+            } elseif (in_array($field, self::STRING_ARRAY_FIELDS, true)) {
+                if (!is_array($value) || array_filter($value, static fn ($item): bool => !is_string($item)) !== []) {
+                    throw new DiscoveryException("Discovery document field '$field' is not an array of strings.");
+                }
+            }
         }
     }
 
     /** @param callable(string): string $fetcher */
-    private static function get(callable $fetcher, string $url): string
+    private static function get(callable $fetcher, string $url, float $deadline, float $timeout): string
     {
+        self::assertBeforeDeadline($deadline, $timeout);
         $body = $fetcher($url);
+        self::assertBeforeDeadline($deadline, $timeout);
+        if (!is_string($body)) {
+            throw new DiscoveryException('The fetcher did not return a string.');
+        }
         if (strlen($body) > self::MAX_BODY_BYTES) {
-            throw new DiscoveryException('Response is too large.');
+            throw new DiscoveryException('Response is larger than ' . self::MAX_BODY_BYTES . ' bytes.');
         }
         return $body;
     }
 
-    /** @return array<string, mixed> */
-    private static function decode(string $body, string $what): array
+    private static function assertBeforeDeadline(float $deadline, float $timeout): void
+    {
+        if (self::now() >= $deadline) {
+            throw new DiscoveryException(sprintf('Discovery did not finish within %g seconds.', $timeout));
+        }
+    }
+
+    private static function now(): float
+    {
+        return hrtime(true) / 1e9;
+    }
+
+    private static function decodeObject(string $body, string $what): \stdClass
     {
         try {
-            $data = json_decode($body, true, 32, JSON_THROW_ON_ERROR);
+            $data = json_decode($body, false, 32, JSON_THROW_ON_ERROR);
         } catch (\JsonException) {
             throw new DiscoveryException("The $what is not valid JSON.");
         }
-        if (!is_array($data) || array_is_list($data)) {
+        if (!$data instanceof \stdClass) {
             throw new DiscoveryException("The $what is not a JSON object.");
         }
         return $data;
+    }
+
+    /** @return array<string, mixed> */
+    private static function toArray(\stdClass $object): array
+    {
+        return json_decode(json_encode($object, JSON_THROW_ON_ERROR), true, 512, JSON_THROW_ON_ERROR);
+    }
+
+    /** A value for an error message: user information removed, at most DISPLAY_LIMIT characters, quoted. */
+    private static function display(string $value): string
+    {
+        $scheme = strpos($value, '://');
+        if ($scheme !== false) {
+            $start = $scheme + 3;
+            $length = strcspn($value, '/?#', $start);
+            $authority = substr($value, $start, $length);
+            $at = strrpos($authority, '@');
+            if ($at !== false) {
+                $value = substr($value, 0, $start) . substr($authority, $at + 1) . substr($value, $start + $length);
+            }
+        }
+        if (preg_match('/^.{' . self::DISPLAY_LIMIT . '}(?=.)/su', $value, $match) === 1) {
+            $value = $match[0] . '…';
+        }
+        return (string) json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
     }
 }
