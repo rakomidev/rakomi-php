@@ -144,6 +144,7 @@ final class DiscoveryTest extends TestCase
         yield 'string root' => ['"issuer"'];
         yield 'null root' => ['null'];
         yield 'too deep' => [str_repeat('[', 40) . str_repeat(']', 40)];
+        yield 'array with an unpaired surrogate' => ['["\\ud800"]'];
         yield 'unparseable object' => ['{"issuer":'];
         yield 'too large' => [str_repeat(' ', Discovery::MAX_BODY_BYTES + 1)];
     }
@@ -182,6 +183,52 @@ final class DiscoveryTest extends TestCase
         yield 'object nested too deeply' => ['{"a":' . str_repeat('[', 40) . str_repeat(']', 40) . '}'];
         yield 'deep object with leading whitespace' => [" \n" . str_repeat('{"a":', 40) . '1' . str_repeat('}', 40)];
         yield 'member name with NUL' => ['{"\\u0000x":1,"issuer":"' . self::ISSUER . '"}'];
+        yield 'deep and malformed object' => ['{"a":' . str_repeat('[', 40)];
+        yield 'malformed, then deep object' => ['{"a": ,' . str_repeat('[', 40)];
+        $metadata = substr(self::json(self::asMetadata()), 1);
+        foreach (['\\ud800', '\\udc00', '\\ud800A', '\\udbff\\\\udc00'] as $escape) {
+            yield "unpaired surrogate $escape in a value" => ['{"x":"' . $escape . '",' . $metadata];
+            yield "unpaired surrogate $escape in a name" => ['{"' . $escape . '":1,' . $metadata];
+            yield "unpaired surrogate $escape in a malformed object" => ['{"x": ,"' . $escape . '"'];
+        }
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function stringsThatAreNotUnpairedSurrogates(): iterable
+    {
+        yield 'a surrogate pair' => ['\\ud83d\\ude00'];
+        yield 'an escaped backslash' => ['\\\\ud800'];
+        yield 'brackets' => [str_repeat('[{', 100)];
+    }
+
+    /** @dataProvider stringsThatAreNotUnpairedSurrogates */
+    public function testAnObjectWithoutAnUnpairedSurrogateIsRead(string $value): void
+    {
+        $calls = [];
+        $result = Discovery::discover(self::ISSUER, self::fetcher([
+            self::AS_URL => '{"x":"' . $value . '",' . substr(self::json(self::asMetadata()), 1),
+            self::JWKS_URL => self::jwks(),
+        ], $calls));
+        self::assertSame(self::ISSUER, $result['issuer']);
+        self::assertSame([self::AS_URL, self::JWKS_URL], $calls);
+    }
+
+    public function testAnObjectAtTheDepthLimitIsRead(): void
+    {
+        $e = self::refused([self::AS_URL => '{"a":' . str_repeat('[', 31) . str_repeat(']', 31) . '}']);
+        self::assertStringContainsString('missing "issuer"', $e->getMessage());
+    }
+
+    public function testAnObjectThatIsNotUtf8FallsThrough(): void
+    {
+        $calls = [];
+        $result = Discovery::discover(self::ISSUER, self::fetcher([
+            self::AS_URL => "{\"x\":\"\xFF\"," . substr(self::json(self::asMetadata()), 1),
+            self::OIDC_URL => self::json(self::metadata()),
+            self::JWKS_URL => self::jwks(),
+        ], $calls));
+        self::assertSame(self::ISSUER, $result['issuer']);
+        self::assertSame([self::AS_URL, self::OIDC_URL, self::JWKS_URL], $calls);
     }
 
     /**
@@ -291,6 +338,31 @@ final class DiscoveryTest extends TestCase
         self::assertSame([self::AS_URL], $calls);
     }
 
+    /** @return iterable<string, array{string, string}> Cc, Cf and Zl characters and their escapes. */
+    public static function unsafeCharacters(): iterable
+    {
+        yield 'DEL' => ["\x7F", '\\u007f'];
+        yield 'NEL' => ["\u{85}", '\\u0085'];
+        yield 'CSI' => ["\u{9B}", '\\u009b'];
+        yield 'RIGHT-TO-LEFT OVERRIDE' => ["\u{202E}", '\\u202e'];
+        yield 'LINE SEPARATOR' => ["\u{2028}", '\\u2028'];
+        yield 'PARAGRAPH SEPARATOR' => ["\u{2029}", '\\u2029'];
+        yield 'LEFT-TO-RIGHT MARK' => ["\u{200E}", '\\u200e'];
+        yield 'LANGUAGE TAG' => ["\u{E0001}", '\\udb40\\udc01'];
+    }
+
+    /** @dataProvider unsafeCharacters */
+    public function testMessagesEscapeControlFormatAndSeparatorCharacters(string $character, string $escaped): void
+    {
+        $e = self::refused([self::AS_URL => self::json(self::asMetadata(['issuer' => "https://evil{$character}.example"]))]);
+        self::assertStringNotContainsString($character, $e->getMessage());
+        self::assertStringContainsString("\"https://evil{$escaped}.example\"", $e->getMessage());
+
+        $e = self::refused([self::AS_URL => self::json(self::asMetadata(["a{$character}_endpoint" => 1]))]);
+        self::assertStringNotContainsString($character, $e->getMessage());
+        self::assertStringContainsString("\"a{$escaped}_endpoint\"", $e->getMessage());
+    }
+
     /** @dataProvider openIdOnlyFields */
     public function testAnOpenIdConnectDocumentNeedsItsOwnFields(string $field): void
     {
@@ -355,6 +427,41 @@ final class DiscoveryTest extends TestCase
         self::assertStringNotContainsString('s3cret', $e->getMessage());
         self::assertStringNotContainsString(str_repeat('a', 80), $e->getMessage());
         self::assertStringContainsString('"https://other.example/' . str_repeat('a', 58) . '…"', $e->getMessage());
+    }
+
+    public function testDiscoveryExceptionIsFinal(): void
+    {
+        self::assertTrue((new \ReflectionClass(DiscoveryException::class))->isFinal());
+    }
+
+    /** @return iterable<string, array{array<string, string|DiscoveryException>, string}> */
+    public static function failuresThatEndDiscovery(): iterable
+    {
+        $metadata = self::json(self::metadata());
+        yield 'both documents unparseable' => [[self::AS_URL => '<html>', self::OIDC_URL => 'not json'], 'not valid JSON'];
+        yield 'last failure other than not found' => [
+            [self::AS_URL => new DiscoveryException('Unexpected HTTP status 503.', 503)],
+            'status 503',
+        ];
+        yield 'key set request failed' => [
+            [self::OIDC_URL => $metadata, self::JWKS_URL => new DiscoveryException('Request failed.')],
+            'Request failed.',
+        ];
+        yield 'key set not JSON' => [[self::OIDC_URL => $metadata, self::JWKS_URL => '<html>'], 'key set is not valid JSON'];
+        yield 'key set not an object' => [[self::OIDC_URL => $metadata, self::JWKS_URL => '[]'], 'key set is not a JSON object'];
+    }
+
+    /**
+     * The internal UnreadableDocument never leaves discovery: the caller gets a DiscoveryException.
+     *
+     * @dataProvider failuresThatEndDiscovery
+     * @param array<string, string|DiscoveryException> $responses
+     */
+    public function testTheFailureThatEndsDiscoveryIsADiscoveryException(array $responses, string $message): void
+    {
+        $e = self::refused($responses);
+        self::assertSame(DiscoveryException::class, get_class($e));
+        self::assertStringContainsString($message, $e->getMessage());
     }
 
     public function testNoDocumentFound(): void

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.2
+
+Security: error messages never carry raw control characters, and every document that arrived as a JSON object
+decides.
+
+- Issuers and field names in error messages escape every character of the Unicode categories Cc, Cf, Zl and Zp
+  (DEL, NEL, C1 controls, bidirectional controls such as U+202E, U+2028 and U+2029) as `\uxxxx`. Before, DEL, the
+  C1 controls and the bidirectional and other format characters were shown as they were.
+- A document that starts as a JSON object and holds a `\u` escape of an unpaired UTF-16 surrogate (such as
+  `"\ud800"`), or nests more than 32 levels deep, stops discovery, also when the rest of it is malformed. Before, an
+  unpaired surrogate moved on to the next URL, and so did a malformed object whose error PHP reported before its
+  depth. A body that is not valid UTF-8, a deep array and other invalid JSON still move on.
+- Breaking: `DiscoveryException` is `final` again. The failure that ends discovery (the last unreadable document,
+  or a key set that cannot be fetched or read) is always a `DiscoveryException`, never the internal class used to
+  move on to the next URL.
+
 ## 0.2.1
 
 Security: a discovery document that arrived as a JSON object always decides, and error messages escape what
