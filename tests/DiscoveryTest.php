@@ -391,6 +391,8 @@ final class DiscoveryTest extends TestCase
         yield 'another loopback address' => ['http://127.0.0.2:3001'];
         yield 'a host that looks local' => ['http://localhost.example.com'];
         yield 'user information before localhost' => ['http://localhost@example.com'];
+        yield 'a host that starts with 127.0.0.1' => ['http://127.0.0.1.evil.com'];
+        yield 'IPv4-mapped IPv6 loopback' => ['http://[::ffff:127.0.0.1]:3001'];
     }
 
     /** @dataProvider badIssuers */
@@ -436,6 +438,26 @@ final class DiscoveryTest extends TestCase
         $calls = [];
         $e = self::refused([$issuer . Discovery::AUTHORIZATION_SERVER_WELL_KNOWN_PATH => self::json($meta)], $calls, $issuer);
         self::assertStringContainsString('"token_endpoint" must be an https URL', $e->getMessage());
+        self::assertSame([$issuer . Discovery::AUTHORIZATION_SERVER_WELL_KNOWN_PATH], $calls);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function loopbackLookalikeHosts(): iterable
+    {
+        yield 'a host that starts with 127.0.0.1' => ['http://127.0.0.1.evil.com/token'];
+        yield 'IPv4-mapped IPv6 loopback' => ['http://[::ffff:127.0.0.1]:3001/token'];
+    }
+
+    /** @dataProvider loopbackLookalikeHosts */
+    public function testALoopbackIssuerRefusesHttpOnALoopbackLookalike(string $endpoint): void
+    {
+        $issuer = 'http://127.0.0.1:3001';
+        $meta = self::asMetadata(['issuer' => $issuer, 'jwks_uri' => $issuer . '/jwks.json', 'token_endpoint' => $endpoint]);
+        $calls = [];
+        self::refused([
+            $issuer . Discovery::AUTHORIZATION_SERVER_WELL_KNOWN_PATH => self::json($meta),
+            $issuer . '/jwks.json' => self::jwks(),
+        ], $calls, $issuer);
         self::assertSame([$issuer . Discovery::AUTHORIZATION_SERVER_WELL_KNOWN_PATH], $calls);
     }
 
