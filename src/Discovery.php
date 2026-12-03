@@ -359,7 +359,7 @@ final class Discovery
      * itself is never kept as the previous one.
      *
      * @param callable(string): string $fetcher
-     * @throws UnreadableDocument when the fetch failed (the deadline is a plain DiscoveryException)
+     * @throws UnreadableDocument when the fetch failed before the deadline (the deadline is a plain DiscoveryException)
      */
     private static function get(
         callable $fetcher,
@@ -369,19 +369,24 @@ final class Discovery
         float $timeout,
     ): string {
         self::assertBeforeDeadline($deadline, $timeout);
+        $failure = null;
         try {
             $body = $fetcher($url);
         } catch (DiscoveryException $e) {
-            if ($ownFetcher) {
-                throw new UnreadableDocument($e->getMessage(), $e->getCode());
-            }
             // Only a three-digit status (100-999) is kept as the code, as only that is shown in the message.
-            throw new UnreadableDocument(self::fetcherFailure($e), self::httpStatus($e) ?? 0);
+            $failure = $ownFetcher
+                ? new UnreadableDocument($e->getMessage(), $e->getCode())
+                : new UnreadableDocument(self::fetcherFailure($e), self::httpStatus($e) ?? 0);
         } catch (\Throwable $e) {
             // \Error too (a TypeError from the fetcher's own code): its message may quote the URL as well.
-            throw new UnreadableDocument(self::fetcherFailure($e));
+            $failure = new UnreadableDocument(self::fetcherFailure($e));
         }
+        // A request that ended after the deadline, failed or not, is the timeout: for the jwks_uri as for a
+        // discovery URL, never the request's own failure and never the next URL.
         self::assertBeforeDeadline($deadline, $timeout);
+        if ($failure !== null) {
+            throw $failure;
+        }
         if (!is_string($body)) {
             throw new UnreadableDocument('The fetcher did not return a string.');
         }

@@ -977,6 +977,51 @@ final class DiscoveryTest extends TestCase
         Discovery::discover(self::ISSUER, $fetcher, 0.05);
     }
 
+    /** @return iterable<string, array{string, \Closure(): string}> */
+    public static function answersAfterTheDeadline(): iterable
+    {
+        $status = static fn (): string => throw new DiscoveryException('Unexpected HTTP status 503.', 503);
+        $notFound = static fn (): string => throw new DiscoveryException('Unexpected HTTP status 404.', 404);
+        $failure = static fn (): string => throw new \RuntimeException('failed');
+        $large = static fn (): string => str_repeat(' ', Discovery::MAX_BODY_BYTES + 1);
+        foreach ([self::AS_URL => 'discovery URL', self::JWKS_URL => 'jwks_uri'] as $url => $name) {
+            yield "$name: status 503" => [$url, $status];
+            yield "$name: status 404" => [$url, $notFound];
+            yield "$name: caller exception" => [$url, $failure];
+            yield "$name: too large" => [$url, $large];
+            yield "$name: not JSON" => [$url, static fn (): string => '<html>'];
+            yield "$name: not an object" => [$url, static fn (): string => '[]'];
+            yield "$name: not UTF-8" => [$url, static fn (): string => "{\"a\":\"\xff\"}"];
+        }
+    }
+
+    /**
+     * A request that ends normally after the deadline (a status, a body that cannot be read) is the
+     * timeout, for a discovery URL as for the jwks_uri: never the next URL, never the request's own failure.
+     *
+     * @dataProvider answersAfterTheDeadline
+     * @param \Closure(): string $answer
+     */
+    public function testAnAnswerAfterTheDeadlineIsTheTimeout(string $slowUrl, \Closure $answer): void
+    {
+        $calls = [];
+        $fetcher = static function (string $url) use ($slowUrl, $answer, &$calls): string {
+            $calls[] = $url;
+            if ($url === $slowUrl) {
+                usleep(60_000);
+                return $answer();
+            }
+            return $url === self::OIDC_URL ? self::json(self::metadata()) : throw new DiscoveryException('nf', 404);
+        };
+        try {
+            Discovery::discover(self::ISSUER, $fetcher, 0.05);
+            self::fail('Discovery finished after its deadline.');
+        } catch (DiscoveryException $e) {
+            self::assertSame('Discovery did not finish within 0.05 seconds.', $e->getMessage());
+        }
+        self::assertSame($slowUrl === self::AS_URL ? [self::AS_URL] : [self::AS_URL, self::OIDC_URL, self::JWKS_URL], $calls);
+    }
+
     public function testRefusesANonPositiveTimeout(): void
     {
         $this->expectException(DiscoveryException::class);
