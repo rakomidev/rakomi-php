@@ -80,14 +80,33 @@ final class Discovery
      *        answered 200, or throws DiscoveryException, with code 404 when the document
      *        does not exist. It must not follow redirects. Discovery checks the deadline
      *        before and after each call. Defaults to a cURL fetcher without redirects.
-     *        What this fetcher throws (any Exception) is a failed request: the error
+     *        What this fetcher throws (any Throwable, an Error included) is a failed request: the error
      *        discovery raises names only its class and code, never its message, and does
      *        not keep it as the previous exception, so no URL or host it carries is shown.
      * @param float $timeout Seconds allowed for the whole call; must be positive.
      * @return array<string, mixed> Discovery metadata plus the key set under `jwks`.
      * @throws DiscoveryException
      */
-    public static function discover(string $issuer, ?callable $fetcher = null, float $timeout = self::TIMEOUT_SECONDS): array
+    public static function discover(
+        #[\SensitiveParameter] string $issuer,
+        ?callable $fetcher = null,
+        float $timeout = self::TIMEOUT_SECONDS,
+    ): array {
+        try {
+            return self::run($issuer, $fetcher, $timeout);
+        } catch (DiscoveryException $e) {
+            // Raised here, where discovery is called, from the message and code only: the trace of the one raised
+            // deeper holds the arguments of the calls it went through (a requested URL, a value read from a
+            // document). It is never passed to a call either, so no trace holds it as an argument.
+            throw new DiscoveryException($e->getMessage(), $e->getCode());
+        }
+    }
+
+    /**
+     * @param callable(string): string|null $fetcher
+     * @return array<string, mixed>
+     */
+    private static function run(#[\SensitiveParameter] string $issuer, ?callable $fetcher, float $timeout): array
     {
         $loopback = self::validateIssuer($issuer);
         if (!($timeout > 0) || is_infinite($timeout)) {
@@ -95,7 +114,7 @@ final class Discovery
         }
         $deadline = self::now() + $timeout;
         $ownFetcher = $fetcher === null;
-        $fetcher ??= static fn (string $url): string => self::fetch($url, $deadline - self::now(), $loopback);
+        $fetcher ??= static fn (#[\SensitiveParameter] string $url): string => self::fetch($url, $deadline - self::now(), $loopback);
 
         $metadata = null;
         $lastError = null;
@@ -142,9 +161,13 @@ final class Discovery
      * @return list<string>
      * @throws DiscoveryException
      */
-    public static function discoveryUrls(string $issuer): array
+    public static function discoveryUrls(#[\SensitiveParameter] string $issuer): array
     {
-        self::validateIssuer($issuer);
+        try {
+            self::validateIssuer($issuer);
+        } catch (DiscoveryException $e) {
+            throw new DiscoveryException($e->getMessage(), $e->getCode());
+        }
         $start = strpos($issuer, '://') + 3;
         $originLength = $start + strcspn($issuer, '/', $start);
         $origin = substr($issuer, 0, $originLength);
@@ -159,8 +182,11 @@ final class Discovery
      * @internal Default fetcher: GET without redirects, bounded time and size.
      * Plain http only when $allowLoopbackHttp is set and the host is a loopback literal.
      */
-    public static function fetch(string $url, float $timeoutSeconds = self::TIMEOUT_SECONDS, bool $allowLoopbackHttp = false): string
-    {
+    public static function fetch(
+        #[\SensitiveParameter] string $url,
+        float $timeoutSeconds = self::TIMEOUT_SECONDS,
+        bool $allowLoopbackHttp = false,
+    ): string {
         $http = self::checkUrl($url, 'url', $allowLoopbackHttp)['scheme'] === 'http';
         $milliseconds = (int) ceil($timeoutSeconds * 1000);
         if ($milliseconds < 1) {
@@ -226,7 +252,7 @@ final class Discovery
      * are different issuers (OpenID Connect Discovery 1.0 section 4.3, RFC 8414 section 3.3).
      * Returns whether the issuer's host is a loopback literal.
      */
-    private static function validateIssuer(string $issuer): bool
+    private static function validateIssuer(#[\SensitiveParameter] string $issuer): bool
     {
         $parts = self::checkUrl($issuer, 'issuer', true);
         if (strpbrk($issuer, '?#') !== false) {
@@ -241,7 +267,7 @@ final class Discovery
      *
      * @return array{scheme: string, loopback: bool}
      */
-    private static function checkUrl(mixed $url, string $name, bool $allowLoopbackHttp): array
+    private static function checkUrl(#[\SensitiveParameter] mixed $url, string $name, bool $allowLoopbackHttp): array
     {
         $shown = self::display($name);
         $insecure = new DiscoveryException(
@@ -277,8 +303,12 @@ final class Discovery
         return ['scheme' => $scheme, 'loopback' => $loopback];
     }
 
-    private static function checkMetadata(\stdClass $document, string $issuer, bool $openIdConfiguration, bool $loopback): void
-    {
+    private static function checkMetadata(
+        #[\SensitiveParameter] \stdClass $document,
+        #[\SensitiveParameter] string $issuer,
+        bool $openIdConfiguration,
+        bool $loopback,
+    ): void {
         if (!property_exists($document, 'issuer')) {
             throw new DiscoveryException('Discovery document is missing ' . self::display('issuer') . '.');
         }
@@ -322,20 +352,34 @@ final class Discovery
      * itself is never kept as the previous one.
      *
      * @param callable(string): string $fetcher
-     * @throws UnreadableDocument when the fetch failed (the deadline is a plain DiscoveryException)
+     * @throws UnreadableDocument when the fetch failed before the deadline (the deadline is a plain DiscoveryException)
      */
-    private static function get(callable $fetcher, bool $ownFetcher, string $url, float $deadline, float $timeout): string
-    {
+    private static function get(
+        callable $fetcher,
+        bool $ownFetcher,
+        #[\SensitiveParameter] string $url,
+        float $deadline,
+        float $timeout,
+    ): string {
         self::assertBeforeDeadline($deadline, $timeout);
+        $failure = null;
         try {
             $body = $fetcher($url);
         } catch (DiscoveryException $e) {
-            $code = $e->getCode();
-            throw new UnreadableDocument($ownFetcher ? $e->getMessage() : self::fetcherFailure($e), $code);
-        } catch (\Exception $e) {
-            throw new UnreadableDocument(self::fetcherFailure($e));
+            // Only a three-digit status (100-999) is kept as the code, as only that is shown in the message.
+            $failure = $ownFetcher
+                ? new UnreadableDocument($e->getMessage(), $e->getCode())
+                : new UnreadableDocument(self::fetcherFailure($e), self::httpStatus($e) ?? 0);
+        } catch (\Throwable $e) {
+            // \Error too (a TypeError from the fetcher's own code): its message may quote the URL as well.
+            $failure = new UnreadableDocument(self::fetcherFailure($e));
         }
+        // A request that ended after the deadline, failed or not, is the timeout: for the jwks_uri as for a
+        // discovery URL, never the request's own failure and never the next URL.
         self::assertBeforeDeadline($deadline, $timeout);
+        if ($failure !== null) {
+            throw $failure;
+        }
         if (!is_string($body)) {
             throw new UnreadableDocument('The fetcher did not return a string.');
         }
@@ -345,15 +389,23 @@ final class Discovery
         return $body;
     }
 
-    private static function fetcherFailure(\Exception $e): string
+    private static function fetcherFailure(\Throwable $e): string
     {
-        $code = $e->getCode();
-        if ($e instanceof DiscoveryException && is_int($code) && $code >= 100 && $code <= 599) {
-            return "Unexpected HTTP status $code.";
+        $status = self::httpStatus($e);
+        if ($status !== null) {
+            return "Unexpected HTTP status $status.";
         }
         $class = new \ReflectionClass($e);
         return 'Request failed: the fetcher threw '
-            . ($class->isAnonymous() ? 'an exception of an anonymous class' : $class->getName()) . '.';
+            . ($class->isAnonymous() ? 'an exception of an anonymous class' : self::displayName($class->getName())) . '.';
+    }
+
+    /** The code of a DiscoveryException when it is a three-digit status (100-999, the bound every
+     * Rakomi SDK uses), else null. */
+    private static function httpStatus(\Throwable $e): ?int
+    {
+        $code = $e->getCode();
+        return $e instanceof DiscoveryException && is_int($code) && $code >= 100 && $code <= 999 ? $code : null;
     }
 
     private static function assertBeforeDeadline(float $deadline, float $timeout): void
@@ -378,7 +430,7 @@ final class Discovery
      *
      * @throws UnreadableDocument when the body is not JSON or its root is not an object
      */
-    private static function decodeObject(string $body, string $what): \stdClass
+    private static function decodeObject(#[\SensitiveParameter] string $body, string $what): \stdClass
     {
         // Invalid UTF-8 is unreadable before anything else, so it falls through even when the
         // body starts as an object that the scan below would refuse.
@@ -412,7 +464,7 @@ final class Discovery
      * more than MAX_DEPTH arrays and objects inside one another (brackets outside strings), or a
      * string holds a `\u` escape of a UTF-16 surrogate that is not half of a pair.
      */
-    private static function refusal(string $body): ?string
+    private static function refusal(#[\SensitiveParameter] string $body): ?string
     {
         // The four hex digits of a \u escape at $at, or null; constant work per escape, so the
         // whole scan is one linear pass over the body.
@@ -471,7 +523,7 @@ final class Discovery
      * controls, code points unassigned in PCRE's Unicode tables, private use, U+2028, U+2029) is
      * escaped as \uxxxx.
      */
-    private static function display(string $value): string
+    private static function display(#[\SensitiveParameter] string $value): string
     {
         $scheme = strpos($value, '://');
         if ($scheme !== false) {
@@ -483,10 +535,37 @@ final class Discovery
                 $value = substr($value, 0, $start) . substr($authority, $at + 1) . substr($value, $start + $length);
             }
         }
-        if (preg_match('/^.{' . self::DISPLAY_LIMIT . '}(?=.)/su', $value, $match) === 1) {
-            $value = $match[0] . '…';
+        return self::escaped((string) json_encode(
+            self::cut($value),
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE,
+        ));
+    }
+
+    /**
+     * A name for an error message, shown as it is but for these: bytes that are not UTF-8 become U+FFFD,
+     * at most DISPLAY_LIMIT characters ("…" appended when cut), and the characters display() escapes
+     * are escaped as \uxxxx.
+     */
+    private static function displayName(#[\SensitiveParameter] string $name): string
+    {
+        return self::escaped(self::cut($name));
+    }
+
+    /** Valid UTF-8 (U+FFFD for any other byte), at most DISPLAY_LIMIT characters, "…" appended when cut. */
+    private static function cut(#[\SensitiveParameter] string $text): string
+    {
+        if (preg_match('//u', $text) !== 1) {
+            $text = (string) json_decode((string) json_encode($text, JSON_INVALID_UTF8_SUBSTITUTE));
         }
-        $quoted = (string) json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+        if (preg_match('/^.{' . self::DISPLAY_LIMIT . '}(?=.)/su', $text, $match) === 1) {
+            $text = $match[0] . '…';
+        }
+        return $text;
+    }
+
+    /** Every character of the categories Cc, Cf, Cn, Co, Zl and Zp in valid UTF-8 text escaped as \uxxxx. */
+    private static function escaped(#[\SensitiveParameter] string $text): string
+    {
         return (string) preg_replace_callback(
             '/[\p{Cc}\p{Cf}\p{Cn}\p{Co}\p{Zl}\p{Zp}]/u',
             // json_encode() gives a non-ASCII character as \uXXXX escapes (a surrogate pair above
@@ -494,7 +573,7 @@ final class Discovery
             static fn (array $match): string => strlen($match[0]) === 1
                 ? sprintf('\\u%04x', ord($match[0]))
                 : trim((string) json_encode($match[0]), '"'),
-            $quoted,
+            $text,
         );
     }
 }
