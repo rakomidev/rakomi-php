@@ -182,8 +182,12 @@ final class DiscoveryTest extends TestCase
     {
         yield 'object nested too deeply' => ['{"a":' . str_repeat('[', 40) . str_repeat(']', 40) . '}'];
         yield 'deep object with leading whitespace' => [" \n" . str_repeat('{"a":', 40) . '1' . str_repeat('}', 40)];
+        yield 'deep object after every JSON whitespace' => [" \t\r\n" . str_repeat('{"a":', 40) . '1' . str_repeat('}', 40)];
         yield 'member name with NUL' => ['{"\\u0000x":1,"issuer":"' . self::ISSUER . '"}'];
         yield 'deep and malformed object' => ['{"a":' . str_repeat('[', 40)];
+        // The depth counter never goes below 0: closing brackets first cannot hide what follows.
+        yield 'closers, then too deep' => ['{' . str_repeat('}', 40) . str_repeat('[', 33)];
+        yield 'mixed closers, then too deep' => ['{' . str_repeat('}]', 40) . str_repeat('[{', 17)];
         yield 'malformed, then deep object' => ['{"a": ,' . str_repeat('[', 40)];
         $metadata = substr(self::json(self::asMetadata()), 1);
         foreach (['\\ud800', '\\udc00', '\\ud800A', '\\udbff\\\\udc00'] as $escape) {
@@ -213,6 +217,32 @@ final class DiscoveryTest extends TestCase
         self::assertSame([self::AS_URL, self::JWKS_URL], $calls);
     }
 
+    /** @return iterable<string, array{string}> */
+    public static function escapeHeavyBodies(): iterable
+    {
+        $fill = static fn (string $unit): string => '{"x":"'
+            . str_repeat($unit, intdiv(Discovery::MAX_BODY_BYTES - 16, strlen($unit))) . '"}';
+        yield 'BMP escapes' => [$fill('\\u0041')];
+        yield 'surrogate pair escapes' => [$fill('\\ud83d\\ude00')];
+        yield 'escapes that are not hex' => [$fill('\\u00zz')];
+        yield 'escaped backslashes' => [$fill('\\\\')];
+        yield 'a high surrogate escape cut short at the end' => [substr($fill('\\u0041'), 0, -2) . '\\ud83d\\ud'];
+    }
+
+    /**
+     * The pre-parse scan is one linear pass: a 1 MiB body made only of escapes is scanned in a
+     * small fraction of the generous bound below (about 30 ms on a laptop).
+     *
+     * @dataProvider escapeHeavyBodies
+     */
+    public function testTheScanOfA1MiBBodyOfEscapesIsLinear(string $body): void
+    {
+        self::assertLessThanOrEqual(Discovery::MAX_BODY_BYTES, strlen($body));
+        $started = hrtime(true);
+        self::refused([self::AS_URL => $body]);
+        self::assertLessThan(2.0, (hrtime(true) - $started) / 1e9);
+    }
+
     public function testAnObjectAtTheDepthLimitIsRead(): void
     {
         $e = self::refused([self::AS_URL => '{"a":' . str_repeat('[', 31) . str_repeat(']', 31) . '}']);
@@ -224,6 +254,61 @@ final class DiscoveryTest extends TestCase
         $calls = [];
         $result = Discovery::discover(self::ISSUER, self::fetcher([
             self::AS_URL => "{\"x\":\"\xFF\"," . substr(self::json(self::asMetadata()), 1),
+            self::OIDC_URL => self::json(self::metadata()),
+            self::JWKS_URL => self::jwks(),
+        ], $calls));
+        self::assertSame(self::ISSUER, $result['issuer']);
+        self::assertSame([self::AS_URL, self::OIDC_URL, self::JWKS_URL], $calls);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function nonUtf8ObjectsTheScanWouldRefuse(): iterable
+    {
+        yield 'too deep' => ["{\"x\":\"\xFF\",\"a\":" . str_repeat('[', 40) . str_repeat(']', 40) . '}'];
+        yield 'unpaired surrogate escape' => ["{\"x\":\"\xFF\",\"y\":\"\\ud800\"}"];
+        yield 'deep and malformed' => ["{\"x\":\"\xC0\xAF\"," . str_repeat('[', 40)];
+    }
+
+    /**
+     * The UTF-8 check runs before the scan for depth and unpaired surrogates, so a body that is
+     * not UTF-8 is unreadable and falls through even when the scan would stop discovery.
+     *
+     * @dataProvider nonUtf8ObjectsTheScanWouldRefuse
+     */
+    public function testANonUtf8ObjectFallsThroughBeforeTheScan(string $body): void
+    {
+        $calls = [];
+        $result = Discovery::discover(self::ISSUER, self::fetcher([
+            self::AS_URL => $body,
+            self::OIDC_URL => self::json(self::metadata()),
+            self::JWKS_URL => self::jwks(),
+        ], $calls));
+        self::assertSame(self::ISSUER, $result['issuer']);
+        self::assertSame([self::AS_URL, self::OIDC_URL, self::JWKS_URL], $calls);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function deepObjectsAfterNonJsonWhitespace(): iterable
+    {
+        $deep = str_repeat('{"a":', 40) . '1' . str_repeat('}', 40);
+        yield 'NO-BREAK SPACE' => ["\u{A0}" . $deep];
+        yield 'IDEOGRAPHIC SPACE' => ["\u{3000}" . $deep];
+        yield 'vertical tab' => ["\x0B" . $deep];
+        yield 'form feed' => ["\x0C" . $deep];
+        yield 'NUL' => ["\x00" . $deep];
+    }
+
+    /**
+     * Only JSON whitespace (space, tab, line feed, carriage return) may come before the "{" of a
+     * body that starts as an object; after any other character it is not JSON and falls through.
+     *
+     * @dataProvider deepObjectsAfterNonJsonWhitespace
+     */
+    public function testOnlyJsonWhitespaceMayPrecedeAnObject(string $body): void
+    {
+        $calls = [];
+        $result = Discovery::discover(self::ISSUER, self::fetcher([
+            self::AS_URL => $body,
             self::OIDC_URL => self::json(self::metadata()),
             self::JWKS_URL => self::jwks(),
         ], $calls));
@@ -338,7 +423,7 @@ final class DiscoveryTest extends TestCase
         self::assertSame([self::AS_URL], $calls);
     }
 
-    /** @return iterable<string, array{string, string}> Cc, Cf and Zl characters and their escapes. */
+    /** @return iterable<string, array{string, string}> Cc, Cf, Cn, Co, Zl and Zp characters and their escapes. */
     public static function unsafeCharacters(): iterable
     {
         yield 'DEL' => ["\x7F", '\\u007f'];
@@ -349,6 +434,10 @@ final class DiscoveryTest extends TestCase
         yield 'PARAGRAPH SEPARATOR' => ["\u{2029}", '\\u2029'];
         yield 'LEFT-TO-RIGHT MARK' => ["\u{200E}", '\\u200e'];
         yield 'LANGUAGE TAG' => ["\u{E0001}", '\\udb40\\udc01'];
+        yield 'PRIVATE USE (Co)' => ["\u{E000}", '\\ue000'];
+        yield 'SUPPLEMENTARY PRIVATE USE (Co)' => ["\u{F0000}", '\\udb80\\udc00'];
+        yield 'UNASSIGNED (Cn)' => ["\u{378}", '\\u0378'];
+        yield 'NONCHARACTER (Cn)' => ["\u{FFFF}", '\\uffff'];
     }
 
     /** @dataProvider unsafeCharacters */

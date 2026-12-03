@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.3
+
+Security hardening of discovery: the same order of checks and the same escaping in every Rakomi SDK.
+
+- A body that is not valid UTF-8 moves on to the next URL before anything else is checked, also when it starts
+  as a JSON object that is too deep or holds an unpaired surrogate escape. Before, such a body stopped discovery.
+- Only JSON whitespace (space, tab, line feed, carriage return) may come before the `{` of a document that starts
+  as an object (unchanged; now pinned by tests), and closing brackets before the first opening one cannot lower the
+  depth counted before parsing (unchanged; now pinned by tests).
+- Error messages also escape unassigned (Cn) and private-use (Co) characters as `\uxxxx`.
+- The scan before parsing reads `\u` escapes without a regular expression per escape: one linear pass over a
+  1 MiB body.
+
 ## 0.2.2
 
 Security: error messages never carry raw control characters, and every document that arrived as a JSON object
