@@ -144,6 +144,7 @@ final class DiscoveryTest extends TestCase
         yield 'string root' => ['"issuer"'];
         yield 'null root' => ['null'];
         yield 'too deep' => [str_repeat('[', 40) . str_repeat(']', 40)];
+        yield 'unparseable object' => ['{"issuer":'];
         yield 'too large' => [str_repeat(' ', Discovery::MAX_BODY_BYTES + 1)];
     }
 
@@ -173,6 +174,31 @@ final class DiscoveryTest extends TestCase
         $e = self::refused([self::AS_URL => '[]', self::OIDC_URL => '[1]'], $calls);
         self::assertStringContainsString('not a JSON object', $e->getMessage());
         self::assertSame([self::AS_URL, self::OIDC_URL], $calls);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function objectsTheParserRefuses(): iterable
+    {
+        yield 'object nested too deeply' => ['{"a":' . str_repeat('[', 40) . str_repeat(']', 40) . '}'];
+        yield 'deep object with leading whitespace' => [" \n" . str_repeat('{"a":', 40) . '1' . str_repeat('}', 40)];
+        yield 'member name with NUL' => ['{"\\u0000x":1,"issuer":"' . self::ISSUER . '"}'];
+    }
+
+    /**
+     * An object was received, so the document is read: discovery stops and the
+     * OpenID Connect document is not requested.
+     *
+     * @dataProvider objectsTheParserRefuses
+     */
+    public function testAnObjectTheParserRefusesStopsDiscovery(string $body): void
+    {
+        $calls = [];
+        self::refused([
+            self::AS_URL => $body,
+            self::OIDC_URL => self::json(self::metadata()),
+            self::JWKS_URL => self::jwks(),
+        ], $calls);
+        self::assertSame([self::AS_URL], $calls);
     }
 
     public function testAnEmptyObjectIsReadAndStopsDiscovery(): void

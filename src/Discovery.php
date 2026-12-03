@@ -95,7 +95,7 @@ final class Discovery
         foreach (self::discoveryUrls($issuer) as $index => $url) {
             try {
                 $document = self::decodeObject(self::get($fetcher, $url, $deadline, $timeout), 'discovery document');
-            } catch (DiscoveryException $e) {
+            } catch (UnreadableDocument $e) {
                 self::assertBeforeDeadline($deadline, $timeout);
                 if ($e->getCode() !== 404) {
                     $lastError = $e;
@@ -305,17 +305,24 @@ final class Discovery
         }
     }
 
-    /** @param callable(string): string $fetcher */
+    /**
+     * @param callable(string): string $fetcher
+     * @throws UnreadableDocument when the fetch failed (the deadline is a plain DiscoveryException)
+     */
     private static function get(callable $fetcher, string $url, float $deadline, float $timeout): string
     {
         self::assertBeforeDeadline($deadline, $timeout);
-        $body = $fetcher($url);
+        try {
+            $body = $fetcher($url);
+        } catch (DiscoveryException $e) {
+            throw new UnreadableDocument($e->getMessage(), $e->getCode(), $e);
+        }
         self::assertBeforeDeadline($deadline, $timeout);
         if (!is_string($body)) {
-            throw new DiscoveryException('The fetcher did not return a string.');
+            throw new UnreadableDocument('The fetcher did not return a string.');
         }
         if (strlen($body) > self::MAX_BODY_BYTES) {
-            throw new DiscoveryException('Response is larger than ' . self::MAX_BODY_BYTES . ' bytes.');
+            throw new UnreadableDocument('Response is larger than ' . self::MAX_BODY_BYTES . ' bytes.');
         }
         return $body;
     }
@@ -332,15 +339,30 @@ final class Discovery
         return hrtime(true) / 1e9;
     }
 
+    /**
+     * A body whose JSON root is an object is read. When the parser refuses such a body only
+     * for its nesting depth or for a member name PHP objects cannot hold (one starting with
+     * NUL), the object was still received: that is a DiscoveryException, which stops discovery.
+     *
+     * @throws UnreadableDocument when the body is not JSON or its root is not an object
+     */
     private static function decodeObject(string $body, string $what): \stdClass
     {
         try {
             $data = json_decode($body, false, 32, JSON_THROW_ON_ERROR);
-        } catch (\JsonException) {
-            throw new DiscoveryException("The $what is not valid JSON.");
+        } catch (\JsonException $e) {
+            if (str_starts_with(ltrim($body, " \t\n\r"), '{')) {
+                if ($e->getCode() === JSON_ERROR_DEPTH) {
+                    throw new DiscoveryException("The $what is nested too deeply.");
+                }
+                if ($e->getCode() === JSON_ERROR_INVALID_PROPERTY_NAME) {
+                    throw new DiscoveryException("The $what has a member name starting with NUL.");
+                }
+            }
+            throw new UnreadableDocument("The $what is not valid JSON.");
         }
         if (!$data instanceof \stdClass) {
-            throw new DiscoveryException("The $what is not a JSON object.");
+            throw new UnreadableDocument("The $what is not a JSON object.");
         }
         return $data;
     }
