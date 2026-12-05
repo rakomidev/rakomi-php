@@ -1,0 +1,54 @@
+name: GitHub release
+
+# Runs on a version tag (v*). Packagist picks the tag up by itself; this workflow publishes the matching
+# GitHub release.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  github-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The tag names the version in composer.json, if it has one
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="$(jq -r '.version // empty' composer.json)"
+          if [ -z "${VERSION}" ]; then
+            echo "composer.json has no version field; the tag is the version"
+            exit 0
+          fi
+          if [ "v${VERSION#v}" != "${TAG}" ]; then
+            echo "ERROR: composer.json is version ${VERSION}, the tag is ${TAG}"
+            exit 1
+          fi
+
+      - name: Create the GitHub release for the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "release ${TAG} already exists"
+            exit 0
+          fi
+          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG}" \
+            --notes "Published to Packagist: rakomi/sdk ${TAG#v}."
