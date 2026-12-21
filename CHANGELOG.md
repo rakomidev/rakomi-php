@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Breaking: a key set that carries private key material is refused.
+
+- Breaking: `Discovery::discover()` refuses the whole key set when any key carries a private or secret member
+  (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth` or `k`; RFC 7517 section 4, RFC 7518 sections 6.2.2, 6.3.2 and 6.4), with
+  `A key of the key set carries the private member "d".` Before, such a key was returned as it was.
+- The issuer in the document must equal the one you asked for, character for character (RFC 8414 section 3.3,
+  OpenID Connect Discovery 1.0 section 4.3); tests now pin this for a trailing slash, the case of the scheme and
+  host, and an explicit default port.
+
 ## 0.2.5
 
 Security: discovery errors carry no URL in their trace, and the deadline wins over a failed key set request.

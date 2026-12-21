@@ -60,6 +60,9 @@ final class Discovery
         'id_token_signing_alg_values_supported',
     ];
 
+    /** Members of a JSON Web Key that hold private or secret key material (RFC 7517 section 4, RFC 7518 sections 6.2.2, 6.3.2, 6.4). */
+    private const PRIVATE_KEY_MEMBERS = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'oth', 'k'];
+
     /** Fields that, when present, must be arrays of strings. */
     private const STRING_ARRAY_FIELDS = [
         'response_types_supported',
@@ -140,6 +143,16 @@ final class Discovery
             $jwks = self::decodeObject(self::get($fetcher, $ownFetcher, $metadata->jwks_uri, $deadline, $timeout), 'key set');
         } catch (UnreadableDocument $e) {
             throw $e->asDiscoveryException();
+        }
+        foreach (is_array($jwks->keys ?? null) ? $jwks->keys : [] as $key) {
+            if (!$key instanceof \stdClass) {
+                continue;
+            }
+            foreach (self::PRIVATE_KEY_MEMBERS as $member) {
+                if (property_exists($key, $member)) {
+                    throw new DiscoveryException('A key of the key set carries the private member ' . self::display($member) . '.');
+                }
+            }
         }
         if (
             !isset($jwks->keys)
