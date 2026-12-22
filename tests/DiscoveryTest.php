@@ -990,6 +990,58 @@ final class DiscoveryTest extends TestCase
         yield 'key not an object' => ['{"keys":[1]}'];
         yield 'not json' => ['not json'];
         yield 'array root' => ['[]'];
+        yield 'RSA private exponent d' => ['{"keys":[{"kty":"RSA","n":"AQAB","e":"AQAB","d":"AQAB"}]}'];
+        yield 'RSA prime p' => ['{"keys":[{"kty":"RSA","n":"AQAB","e":"AQAB","p":"AQAB"}]}'];
+        yield 'RSA prime q' => ['{"keys":[{"kty":"RSA","n":"AQAB","e":"AQAB","q":"AQAB"}]}'];
+        yield 'RSA dp' => ['{"keys":[{"kty":"RSA","n":"AQAB","e":"AQAB","dp":"AQAB"}]}'];
+        yield 'RSA dq' => ['{"keys":[{"kty":"RSA","n":"AQAB","e":"AQAB","dq":"AQAB"}]}'];
+        yield 'RSA qi' => ['{"keys":[{"kty":"RSA","n":"AQAB","e":"AQAB","qi":"AQAB"}]}'];
+        yield 'RSA oth' => ['{"keys":[{"kty":"RSA","n":"AQAB","e":"AQAB","oth":[]}]}'];
+        yield 'oct key value k' => ['{"keys":[{"kty":"oct","k":"c2VjcmV0"}]}'];
+        yield 'EC private d' => ['{"keys":[{"kty":"EC","crv":"P-256","x":"AQAB","y":"AQAB","d":"AQAB"}]}'];
+        yield 'private member on the second key' => ['{"keys":[{"kty":"EC","kid":"k1"},{"kty":"EC","kid":"k2","d":"AQAB"}]}'];
+    }
+
+    public function testAKeySetWithAPrivateMemberIsRefusedAsAWhole(): void
+    {
+        $e = self::refused([
+            self::OIDC_URL => self::json(self::metadata()),
+            self::JWKS_URL => '{"keys":[{"kty":"EC","kid":"k1"},{"kty":"RSA","kid":"k2","d":"AQAB"}]}',
+        ]);
+        self::assertSame("A key of the key set carries the private member \"d\".", $e->getMessage());
+    }
+
+    public function testAPublicKeySetIsNotRefusedForMembersThatAreNotPrivate(): void
+    {
+        $result = Discovery::discover(self::ISSUER, self::fetcher([
+            self::OIDC_URL => self::json(self::metadata()),
+            self::JWKS_URL => '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"AQAB","e":"AQAB","x5c":["AQAB"]}]}',
+        ]));
+        self::assertSame('k1', $result['jwks']['keys'][0]['kid']);
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function issuersThatDiffer(): iterable
+    {
+        yield 'document adds a trailing slash' => [self::ISSUER, self::ISSUER . '/'];
+        yield 'document drops the trailing slash' => [self::ISSUER . '/', self::ISSUER];
+        yield 'document adds a path slash' => [self::ISSUER . '/t/x', self::ISSUER . '/t/x/'];
+        yield 'document upper-cases the scheme' => [self::ISSUER, 'HTTPS://issuer.example'];
+        yield 'document upper-cases the host' => [self::ISSUER, 'https://ISSUER.example'];
+        yield 'document names the default port' => [self::ISSUER, self::ISSUER . ':443'];
+    }
+
+    /** @dataProvider issuersThatDiffer */
+    public function testIssuerComparisonIsExact(string $requested, string $documented): void
+    {
+        $calls = [];
+        [$asUrl, $oidcUrl] = Discovery::discoveryUrls($requested);
+        $e = self::refused([
+            $asUrl => self::json(self::asMetadata(['issuer' => $documented])),
+            $oidcUrl => self::json(self::metadata(['issuer' => $documented])),
+        ], $calls, $requested);
+        self::assertStringContainsString('does not match the requested issuer', $e->getMessage());
+        self::assertCount(1, $calls, 'a mismatch stops discovery before the next URL');
     }
 
     /** @dataProvider badKeySets */

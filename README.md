@@ -53,7 +53,9 @@ the Rakomi platform, not of your tenant, and its keys never verify your tokens.
     `subject_types_supported` and `id_token_signing_alg_values_supported`;
   - `jwks_uri` and every `*_endpoint` member is an https URL without user
     information, and the `*_supported` lists it reads are arrays of strings;
-- then fetches the key set at `jwks_uri`, which must hold a non-empty `keys` array;
+- then fetches the key set at `jwks_uri`, which must hold a non-empty `keys` array of public
+  keys: a key that carries a private or secret member (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`)
+  refuses the whole set (RFC 7517 section 9.1);
 - accepts https only and never follows redirects; plain http is accepted only for
   an issuer on `localhost`, `127.0.0.1` or `[::1]` (local development), and then
   only for URLs on one of those hosts;
