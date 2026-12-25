@@ -50,5 +50,9 @@ jobs:
             echo "release ${TAG} already exists"
             exit 0
           fi
-          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG}" \
-            --notes "Published to Packagist: rakomi/sdk ${TAG#v}."
+          kind=()
+          if [[ "${TAG}" == *-* ]]; then
+            kind=(--prerelease)
+          fi
+          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG}" "${kind[@]}" \
+            --notes "Tagged for Packagist: rakomi/sdk ${TAG#v}."

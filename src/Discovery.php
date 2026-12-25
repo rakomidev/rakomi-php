@@ -63,6 +63,9 @@ final class Discovery
     /** Members of a JSON Web Key that hold private or secret key material (RFC 7517 section 4, RFC 7518 sections 6.2.2, 6.3.2, 6.4). */
     private const PRIVATE_KEY_MEMBERS = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'oth', 'k'];
 
+    /** Endpoints the browser is sent to: they receive no credential, code or token from this library. */
+    private const BROWSER_ENDPOINTS = ['authorization_endpoint', 'end_session_endpoint'];
+
     /** Fields that, when present, must be arrays of strings. */
     private const STRING_ARRAY_FIELDS = [
         'response_types_supported',
@@ -101,22 +104,71 @@ final class Discovery
             // Raised here, where discovery is called, from the message and code only: the trace of the one raised
             // deeper holds the arguments of the calls it went through (a requested URL, a value read from a
             // document). It is never passed to a call either, so no trace holds it as an argument.
-            throw new DiscoveryException($e->getMessage(), $e->getCode());
+            throw new DiscoveryException($e->getMessage(), $e->getCode(), errorCode: $e->errorCode);
         }
+    }
+
+    /**
+     * @internal Discovery over a client's transport.
+     * @return array{0: array<string, mixed>, 1: int|null} The metadata with the key set under `jwks`, and the seconds
+     *         the key set may be kept (its max-age; null when it names none).
+     * @throws DiscoveryException
+     */
+    public static function read(#[\SensitiveParameter] string $issuer, Transport $transport, float $timeout): array
+    {
+        try {
+            $maxAge = null;
+            $metadata = self::run($issuer, null, $timeout, $transport, $maxAge);
+            return [$metadata, $maxAge];
+        } catch (DiscoveryException $e) {
+            throw new DiscoveryException($e->getMessage(), $e->getCode(), errorCode: $e->errorCode);
+        }
+    }
+
+    /**
+     * @internal The key set alone, read over a client's transport.
+     * @return array{0: array<string, mixed>, 1: int|null} The key set and the seconds it may be kept.
+     * @throws DiscoveryException
+     */
+    public static function readKeySet(#[\SensitiveParameter] string $jwksUri, Transport $transport, float $timeout): array
+    {
+        $deadline = self::now() + $timeout;
+        try {
+            $maxAge = null;
+            $jwks = self::keySet(self::transportFetcher($transport, $deadline), false, $jwksUri, $deadline, $timeout, $maxAge);
+            return [self::toArray($jwks), $maxAge];
+        } catch (DiscoveryException $e) {
+            throw new DiscoveryException($e->getMessage(), $e->getCode(), errorCode: $e->errorCode);
+        }
+    }
+
+    /** @return \Closure(string): Response */
+    private static function transportFetcher(Transport $transport, float $deadline): \Closure
+    {
+        return static fn (#[\SensitiveParameter] string $url): Response
+            => $transport->send('GET', $url, ['accept' => 'application/json'], null, $deadline - self::now());
     }
 
     /**
      * @param callable(string): string|null $fetcher
      * @return array<string, mixed>
      */
-    private static function run(#[\SensitiveParameter] string $issuer, ?callable $fetcher, float $timeout): array
-    {
+    private static function run(
+        #[\SensitiveParameter] string $issuer,
+        ?callable $fetcher,
+        float $timeout,
+        ?Transport $transport = null,
+        ?int &$maxAge = null,
+    ): array {
         $loopback = self::validateIssuer($issuer);
         if (!($timeout > 0) || is_infinite($timeout)) {
-            throw new DiscoveryException('The timeout must be a positive number of seconds.');
+            throw new DiscoveryException('The timeout must be a positive number of seconds.', errorCode: 'config/invalid_option');
         }
         $deadline = self::now() + $timeout;
-        $ownFetcher = $fetcher === null;
+        $ownFetcher = $fetcher === null && $transport === null;
+        if ($transport !== null) {
+            $fetcher = self::transportFetcher($transport, $deadline);
+        }
         $fetcher ??= static fn (#[\SensitiveParameter] string $url): string => self::fetch($url, $deadline - self::now(), $loopback);
 
         $metadata = null;
@@ -131,7 +183,7 @@ final class Discovery
                 }
                 continue;
             }
-            self::checkMetadata($document, $issuer, $index === 1, $loopback);
+            self::checkMetadata($document, $issuer, $index === 1, $loopback, self::origin($url));
             $metadata = $document;
             break;
         }
@@ -139,8 +191,27 @@ final class Discovery
             throw $lastError ?? new DiscoveryException('No discovery document was found for the issuer.');
         }
 
+        $jwks = self::keySet($fetcher, $ownFetcher, $metadata->jwks_uri, $deadline, $timeout, $maxAge);
+        $result = self::toArray($metadata);
+        $result['jwks'] = self::toArray($jwks);
+        return $result;
+    }
+
+    /**
+     * Fetches and checks a key set.
+     *
+     * @param callable(string): (string|Response) $fetcher
+     */
+    private static function keySet(
+        callable $fetcher,
+        bool $ownFetcher,
+        #[\SensitiveParameter] string $jwksUri,
+        float $deadline,
+        float $timeout,
+        ?int &$maxAge,
+    ): \stdClass {
         try {
-            $jwks = self::decodeObject(self::get($fetcher, $ownFetcher, $metadata->jwks_uri, $deadline, $timeout), 'key set');
+            $jwks = self::decodeObject(self::get($fetcher, $ownFetcher, $jwksUri, $deadline, $timeout, $maxAge), 'key set');
         } catch (UnreadableDocument $e) {
             throw $e->asDiscoveryException();
         }
@@ -150,7 +221,7 @@ final class Discovery
             }
             foreach (self::PRIVATE_KEY_MEMBERS as $member) {
                 if (property_exists($key, $member)) {
-                    throw new DiscoveryException('A key of the key set carries the private member ' . self::display($member) . '.');
+                    throw new DiscoveryException('A key of the key set carries the private member ' . self::display($member) . '.', errorCode: 'discovery/invalid_document');
                 }
             }
         }
@@ -160,12 +231,9 @@ final class Discovery
             || $jwks->keys === []
             || array_filter($jwks->keys, static fn ($key): bool => !$key instanceof \stdClass) !== []
         ) {
-            throw new DiscoveryException('Key set is missing a non-empty ' . self::display('keys') . ' array of objects.');
+            throw new DiscoveryException('Key set is missing a non-empty ' . self::display('keys') . ' array of objects.', errorCode: 'discovery/invalid_document');
         }
-
-        $result = self::toArray($metadata);
-        $result['jwks'] = self::toArray($jwks);
-        return $result;
+        return $jwks;
     }
 
     /**
@@ -179,7 +247,7 @@ final class Discovery
         try {
             self::validateIssuer($issuer);
         } catch (DiscoveryException $e) {
-            throw new DiscoveryException($e->getMessage(), $e->getCode());
+            throw new DiscoveryException($e->getMessage(), $e->getCode(), errorCode: $e->errorCode);
         }
         $start = strpos($issuer, '://') + 3;
         $originLength = $start + strcspn($issuer, '/', $start);
@@ -203,7 +271,7 @@ final class Discovery
         $http = self::checkUrl($url, 'url', $allowLoopbackHttp)['scheme'] === 'http';
         $milliseconds = (int) ceil($timeoutSeconds * 1000);
         if ($milliseconds < 1) {
-            throw new DiscoveryException('Request timed out.');
+            throw new DiscoveryException('Request timed out.', errorCode: 'discovery/timeout');
         }
         $ch = curl_init($url);
         if ($ch === false) {
@@ -233,10 +301,10 @@ final class Discovery
         unset($ch);
 
         if ($tooLarge || $errno === CURLE_FILESIZE_EXCEEDED) {
-            throw new DiscoveryException('Response is larger than ' . self::MAX_BODY_BYTES . ' bytes.');
+            throw new DiscoveryException('Response is larger than ' . self::MAX_BODY_BYTES . ' bytes.', errorCode: 'discovery/too_large');
         }
         if ($errno === CURLE_OPERATION_TIMEDOUT) {
-            throw new DiscoveryException('Request timed out.');
+            throw new DiscoveryException('Request timed out.', errorCode: 'discovery/timeout');
         }
         if ($ok === false || $errno !== 0) {
             throw new DiscoveryException('Request failed.');
@@ -267,9 +335,10 @@ final class Discovery
      */
     private static function validateIssuer(#[\SensitiveParameter] string $issuer): bool
     {
-        $parts = self::checkUrl($issuer, 'issuer', true);
+        $code = trim($issuer) === '' ? 'config/missing_issuer' : 'config/invalid_issuer';
+        $parts = self::checkUrl($issuer, 'issuer', true, $code);
         if (strpbrk($issuer, '?#') !== false) {
-            throw new DiscoveryException('Issuer must not contain a query or fragment.');
+            throw new DiscoveryException('Issuer must not contain a query or fragment.', errorCode: $code);
         }
         return $parts['loopback'];
     }
@@ -280,11 +349,16 @@ final class Discovery
      *
      * @return array{scheme: string, loopback: bool}
      */
-    private static function checkUrl(#[\SensitiveParameter] mixed $url, string $name, bool $allowLoopbackHttp): array
-    {
+    private static function checkUrl(
+        #[\SensitiveParameter] mixed $url,
+        string $name,
+        bool $allowLoopbackHttp,
+        string $errorCode = 'discovery/failed',
+    ): array {
         $shown = self::display($name);
         $insecure = new DiscoveryException(
-            "$shown must be an https URL (http only for localhost, 127.0.0.1 or [::1])."
+            "$shown must be an https URL (http only for localhost, 127.0.0.1 or [::1]).",
+            errorCode: $errorCode,
         );
         if (!is_string($url) || $url === '' || preg_match('/(*UCP)[\s\p{Cc}]/u', $url) !== 0) {
             throw $insecure;
@@ -299,7 +373,7 @@ final class Discovery
         $start = strlen($scheme) + 3;
         $authority = substr($url, $start, strcspn($url, '/?#', $start));
         if (str_contains($authority, '@')) {
-            throw new DiscoveryException("$shown must not carry user information.");
+            throw new DiscoveryException("$shown must not carry user information.", errorCode: $errorCode);
         }
         $host = (string) preg_replace('/:[0-9]+$/', '', $authority);
         if ($host === '' || str_contains($authority, '\\')) {
@@ -316,24 +390,34 @@ final class Discovery
         return ['scheme' => $scheme, 'loopback' => $loopback];
     }
 
+    /** The origin of a checked URL: scheme and host in lower case, and the port, the scheme's default one included. */
+    private static function origin(#[\SensitiveParameter] string $url): string
+    {
+        $parts = parse_url($url);
+        $scheme = strtolower($parts['scheme']);
+        return $scheme . '://' . strtolower($parts['host']) . ':' . ($parts['port'] ?? ($scheme === 'https' ? 443 : 80));
+    }
+
     private static function checkMetadata(
         #[\SensitiveParameter] \stdClass $document,
         #[\SensitiveParameter] string $issuer,
         bool $openIdConfiguration,
         bool $loopback,
+        #[\SensitiveParameter] string $origin,
     ): void {
+        $code = 'discovery/invalid_document';
         if (!property_exists($document, 'issuer')) {
-            throw new DiscoveryException('Discovery document is missing ' . self::display('issuer') . '.');
+            throw new DiscoveryException('Discovery document is missing ' . self::display('issuer') . '.', errorCode: $code);
         }
         if (!is_string($document->issuer)) {
-            throw new DiscoveryException('Discovery document field ' . self::display('issuer') . ' is not a string.');
+            throw new DiscoveryException('Discovery document field ' . self::display('issuer') . ' is not a string.', errorCode: $code);
         }
         if ($document->issuer !== $issuer) {
             throw new DiscoveryException(sprintf(
                 'Discovery document issuer %s does not match the requested issuer %s.',
                 self::display($document->issuer),
                 self::display($issuer),
-            ));
+            ), errorCode: 'discovery/issuer_mismatch');
         }
 
         $required = $openIdConfiguration
@@ -341,18 +425,26 @@ final class Discovery
             : self::REQUIRED_FIELDS;
         foreach ($required as $field) {
             if (!property_exists($document, $field) || $document->{$field} === '' || $document->{$field} === []) {
-                throw new DiscoveryException('Discovery document is missing ' . self::display($field) . '.');
+                throw new DiscoveryException('Discovery document is missing ' . self::display($field) . '.', errorCode: $code);
             }
         }
 
         foreach (get_object_vars($document) as $field => $value) {
             $field = (string) $field;
             if ($field === 'jwks_uri' || str_ends_with($field, '_endpoint')) {
-                self::checkUrl($value, $field, $loopback);
+                self::checkUrl($value, $field, $loopback, $code);
+                if (!in_array($field, self::BROWSER_ENDPOINTS, true) && self::origin($value) !== $origin) {
+                    // A client secret, a code or a token sent there would go to another host.
+                    throw new DiscoveryException(
+                        self::display($field) . ' is not on the origin the document was read from.',
+                        errorCode: $code,
+                    );
+                }
             } elseif (in_array($field, self::STRING_ARRAY_FIELDS, true)) {
                 if (!is_array($value) || array_filter($value, static fn ($item): bool => !is_string($item)) !== []) {
                     throw new DiscoveryException(
-                        'Discovery document field ' . self::display($field) . ' is not an array of strings.'
+                        'Discovery document field ' . self::display($field) . ' is not an array of strings.',
+                        errorCode: $code,
                     );
                 }
             }
@@ -364,7 +456,7 @@ final class Discovery
      * quote the URL, its authority or its host, so only its class and code are shown, and the exception
      * itself is never kept as the previous one.
      *
-     * @param callable(string): string $fetcher
+     * @param callable(string): (string|Response) $fetcher
      * @throws UnreadableDocument when the fetch failed before the deadline (the deadline is a plain DiscoveryException)
      */
     private static function get(
@@ -373,6 +465,7 @@ final class Discovery
         #[\SensitiveParameter] string $url,
         float $deadline,
         float $timeout,
+        ?int &$maxAge = null,
     ): string {
         self::assertBeforeDeadline($deadline, $timeout);
         $failure = null;
@@ -381,7 +474,7 @@ final class Discovery
         } catch (DiscoveryException $e) {
             // Only a three-digit status (100-999) is kept as the code, as only that is shown in the message.
             $failure = $ownFetcher
-                ? new UnreadableDocument($e->getMessage(), $e->getCode())
+                ? new UnreadableDocument($e->getMessage(), $e->getCode(), $e->errorCode)
                 : new UnreadableDocument(self::fetcherFailure($e), self::httpStatus($e) ?? 0);
         } catch (\Throwable $e) {
             // \Error too (a TypeError from the fetcher's own code): its message may quote the URL as well.
@@ -393,11 +486,21 @@ final class Discovery
         if ($failure !== null) {
             throw $failure;
         }
+        if ($body instanceof Response) {
+            if ($body->status !== 200) {
+                throw new UnreadableDocument("Unexpected HTTP status {$body->status}.", $body->status);
+            }
+            $cacheControl = $body->headers['cache-control'] ?? '';
+            if (preg_match('/(?:^|[,\s])max-age=(\d{1,10})(?:$|[,\s;])/iD', $cacheControl, $match) === 1) {
+                $maxAge = (int) $match[1];
+            }
+            $body = $body->body;
+        }
         if (!is_string($body)) {
             throw new UnreadableDocument('The fetcher did not return a string.');
         }
         if (strlen($body) > self::MAX_BODY_BYTES) {
-            throw new UnreadableDocument('Response is larger than ' . self::MAX_BODY_BYTES . ' bytes.');
+            throw new UnreadableDocument('Response is larger than ' . self::MAX_BODY_BYTES . ' bytes.', 0, 'discovery/too_large');
         }
         return $body;
     }
@@ -424,7 +527,7 @@ final class Discovery
     private static function assertBeforeDeadline(float $deadline, float $timeout): void
     {
         if (self::now() >= $deadline) {
-            throw new DiscoveryException(sprintf('Discovery did not finish within %g seconds.', $timeout));
+            throw new DiscoveryException(sprintf('Discovery did not finish within %g seconds.', $timeout), errorCode: 'discovery/timeout');
         }
     }
 
@@ -454,7 +557,7 @@ final class Discovery
         $refusal = self::refusal($body);
         if ($refusal !== null) {
             if ($object) {
-                throw new DiscoveryException("The $what is a JSON object $refusal.");
+                throw new DiscoveryException("The $what is a JSON object $refusal.", errorCode: 'discovery/invalid_document');
             }
             throw new UnreadableDocument("The $what is not valid JSON.");
         }
@@ -462,7 +565,7 @@ final class Discovery
             $data = json_decode($body, false, self::MAX_DEPTH + 1, JSON_THROW_ON_ERROR);
         } catch (\JsonException $e) {
             if ($object && $e->getCode() === JSON_ERROR_INVALID_PROPERTY_NAME) {
-                throw new DiscoveryException("The $what has a member name starting with NUL.");
+                throw new DiscoveryException("The $what has a member name starting with NUL.", errorCode: 'discovery/invalid_document');
             }
             throw new UnreadableDocument("The $what is not valid JSON.");
         }

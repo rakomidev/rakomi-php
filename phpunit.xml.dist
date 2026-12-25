@@ -5,6 +5,10 @@
          colors="true"
          failOnWarning="true"
          failOnRisky="true">
+    <php>
+        <!-- Traces hold arguments, whatever the php.ini in use: the tests check that none of them is a secret. -->
+        <ini name="zend.exception_ignore_args" value="0"/>
+    </php>
     <testsuites>
         <testsuite name="unit">
             <directory>tests</directory>
