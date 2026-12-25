@@ -16,7 +16,11 @@
         "ext-openssl": "*"
     },
     "require-dev": {
-        "phpunit/phpunit": "^10.5"
+        "phpunit/phpunit": "^10.5",
+        "psr/simple-cache": "^2.0 || ^3.0"
+    },
+    "suggest": {
+        "psr/simple-cache-implementation": "A PSR-16 cache shares the issuer's metadata and keys between PHP processes"
     },
     "autoload": {
         "psr-4": { "Rakomi\\": "src/" }

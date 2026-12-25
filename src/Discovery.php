@@ -110,16 +110,18 @@ final class Discovery
 
     /**
      * @internal Discovery over a client's transport.
-     * @return array{0: array<string, mixed>, 1: int|null} The metadata with the key set under `jwks`, and the seconds
-     *         the key set may be kept (its max-age; null when it names none).
+     * @return array{0: array<string, mixed>, 1: int|null, 2: array{metadata: string, openid: bool, jwks: string}} The
+     *         metadata with the key set under `jwks`, the seconds the key set may be kept (its max-age; null when it
+     *         names none), and both documents as they were read, for check().
      * @throws DiscoveryException
      */
     public static function read(#[\SensitiveParameter] string $issuer, Transport $transport, float $timeout): array
     {
         try {
             $maxAge = null;
-            $metadata = self::run($issuer, null, $timeout, $transport, $maxAge);
-            return [$metadata, $maxAge];
+            $source = [];
+            $metadata = self::run($issuer, null, $timeout, $transport, $maxAge, $source);
+            return [$metadata, $maxAge, $source];
         } catch (DiscoveryException $e) {
             throw new DiscoveryException($e->getMessage(), $e->getCode(), errorCode: $e->errorCode);
         }
@@ -127,7 +129,8 @@ final class Discovery
 
     /**
      * @internal The key set alone, read over a client's transport.
-     * @return array{0: array<string, mixed>, 1: int|null} The key set and the seconds it may be kept.
+     * @return array{0: array<string, mixed>, 1: int|null, 2: string} The key set, the seconds it may be kept, and the
+     *         document as it was read.
      * @throws DiscoveryException
      */
     public static function readKeySet(#[\SensitiveParameter] string $jwksUri, Transport $transport, float $timeout): array
@@ -135,11 +138,45 @@ final class Discovery
         $deadline = self::now() + $timeout;
         try {
             $maxAge = null;
-            $jwks = self::keySet(self::transportFetcher($transport, $deadline), false, $jwksUri, $deadline, $timeout, $maxAge);
-            return [self::toArray($jwks), $maxAge];
+            $body = '';
+            $jwks = self::keySet(self::transportFetcher($transport, $deadline), false, $jwksUri, $deadline, $timeout, $maxAge, $body);
+            return [self::toArray($jwks), $maxAge, $body];
         } catch (DiscoveryException $e) {
             throw new DiscoveryException($e->getMessage(), $e->getCode(), errorCode: $e->errorCode);
         }
+    }
+
+    /**
+     * @internal Documents kept from an earlier read(), checked like fetched ones.
+     * @return array<string, mixed> The metadata with the key set under `jwks`.
+     * @throws DiscoveryException|UnreadableDocument
+     */
+    public static function check(
+        #[\SensitiveParameter] string $issuer,
+        #[\SensitiveParameter] string $metadata,
+        bool $openIdConfiguration,
+        #[\SensitiveParameter] string $jwks,
+    ): array {
+        self::assertSize($metadata);
+        self::assertSize($jwks);
+        $document = self::decodeObject($metadata, 'discovery document');
+        self::checkMetadata($document, $issuer, $openIdConfiguration, self::validateIssuer($issuer), self::origin($issuer));
+        return ['jwks' => self::toArray(self::decodeKeySet($jwks))] + self::toArray($document);
+    }
+
+    /**
+     * @internal A key set kept from an earlier read, checked like a fetched one, as is the URL it is read again from.
+     * @return array<string, mixed>
+     * @throws DiscoveryException|UnreadableDocument
+     */
+    public static function checkKeySet(
+        #[\SensitiveParameter] string $issuer,
+        #[\SensitiveParameter] string $jwksUri,
+        #[\SensitiveParameter] string $jwks,
+    ): array {
+        self::assertSize($jwks);
+        self::checkEndpoint('jwks_uri', $jwksUri, self::validateIssuer($issuer), self::origin($issuer));
+        return self::toArray(self::decodeKeySet($jwks));
     }
 
     /** @return \Closure(string): Response */
@@ -151,6 +188,7 @@ final class Discovery
 
     /**
      * @param callable(string): string|null $fetcher
+     * @param array{metadata?: string, openid?: bool, jwks?: string} $source
      * @return array<string, mixed>
      */
     private static function run(
@@ -159,6 +197,7 @@ final class Discovery
         float $timeout,
         ?Transport $transport = null,
         ?int &$maxAge = null,
+        array &$source = [],
     ): array {
         $loopback = self::validateIssuer($issuer);
         if (!($timeout > 0) || is_infinite($timeout)) {
@@ -175,7 +214,8 @@ final class Discovery
         $lastError = null;
         foreach (self::discoveryUrls($issuer) as $index => $url) {
             try {
-                $document = self::decodeObject(self::get($fetcher, $ownFetcher, $url, $deadline, $timeout), 'discovery document');
+                $body = self::get($fetcher, $ownFetcher, $url, $deadline, $timeout);
+                $document = self::decodeObject($body, 'discovery document');
             } catch (UnreadableDocument $e) {
                 self::assertBeforeDeadline($deadline, $timeout);
                 if ($e->getCode() !== 404) {
@@ -185,13 +225,16 @@ final class Discovery
             }
             self::checkMetadata($document, $issuer, $index === 1, $loopback, self::origin($url));
             $metadata = $document;
+            $source = ['metadata' => $body, 'openid' => $index === 1];
             break;
         }
         if ($metadata === null) {
             throw $lastError ?? new DiscoveryException('No discovery document was found for the issuer.');
         }
 
-        $jwks = self::keySet($fetcher, $ownFetcher, $metadata->jwks_uri, $deadline, $timeout, $maxAge);
+        $keys = '';
+        $jwks = self::keySet($fetcher, $ownFetcher, $metadata->jwks_uri, $deadline, $timeout, $maxAge, $keys);
+        $source['jwks'] = $keys;
         $result = self::toArray($metadata);
         $result['jwks'] = self::toArray($jwks);
         return $result;
@@ -209,12 +252,20 @@ final class Discovery
         float $deadline,
         float $timeout,
         ?int &$maxAge,
+        string &$body,
     ): \stdClass {
         try {
-            $jwks = self::decodeObject(self::get($fetcher, $ownFetcher, $jwksUri, $deadline, $timeout, $maxAge), 'key set');
+            $body = self::get($fetcher, $ownFetcher, $jwksUri, $deadline, $timeout, $maxAge);
+            return self::decodeKeySet($body);
         } catch (UnreadableDocument $e) {
             throw $e->asDiscoveryException();
         }
+    }
+
+    /** @throws DiscoveryException|UnreadableDocument */
+    private static function decodeKeySet(#[\SensitiveParameter] string $body): \stdClass
+    {
+        $jwks = self::decodeObject($body, 'key set');
         foreach (is_array($jwks->keys ?? null) ? $jwks->keys : [] as $key) {
             if (!$key instanceof \stdClass) {
                 continue;
@@ -432,14 +483,7 @@ final class Discovery
         foreach (get_object_vars($document) as $field => $value) {
             $field = (string) $field;
             if ($field === 'jwks_uri' || str_ends_with($field, '_endpoint')) {
-                self::checkUrl($value, $field, $loopback, $code);
-                if (!in_array($field, self::BROWSER_ENDPOINTS, true) && self::origin($value) !== $origin) {
-                    // A client secret, a code or a token sent there would go to another host.
-                    throw new DiscoveryException(
-                        self::display($field) . ' is not on the origin the document was read from.',
-                        errorCode: $code,
-                    );
-                }
+                self::checkEndpoint($field, $value, $loopback, $origin);
             } elseif (in_array($field, self::STRING_ARRAY_FIELDS, true)) {
                 if (!is_array($value) || array_filter($value, static fn ($item): bool => !is_string($item)) !== []) {
                     throw new DiscoveryException(
@@ -448,6 +492,23 @@ final class Discovery
                     );
                 }
             }
+        }
+    }
+
+    private static function checkEndpoint(
+        string $field,
+        #[\SensitiveParameter] mixed $value,
+        bool $loopback,
+        #[\SensitiveParameter] string $origin,
+    ): void {
+        $code = 'discovery/invalid_document';
+        self::checkUrl($value, $field, $loopback, $code);
+        if (!in_array($field, self::BROWSER_ENDPOINTS, true) && self::origin($value) !== $origin) {
+            // A client secret, a code or a token sent there would go to another host.
+            throw new DiscoveryException(
+                self::display($field) . ' is not on the origin the document was read from.',
+                errorCode: $code,
+            );
         }
     }
 
@@ -499,10 +560,16 @@ final class Discovery
         if (!is_string($body)) {
             throw new UnreadableDocument('The fetcher did not return a string.');
         }
+        self::assertSize($body);
+        return $body;
+    }
+
+    /** @throws UnreadableDocument */
+    private static function assertSize(#[\SensitiveParameter] string $body): void
+    {
         if (strlen($body) > self::MAX_BODY_BYTES) {
             throw new UnreadableDocument('Response is larger than ' . self::MAX_BODY_BYTES . ' bytes.', 0, 'discovery/too_large');
         }
-        return $body;
     }
 
     private static function fetcherFailure(\Throwable $e): string
