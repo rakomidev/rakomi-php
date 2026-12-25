@@ -2,8 +2,21 @@
 
 ## Unreleased
 
-Breaking: a key set that carries private key material is refused.
+The full sign-in flow: `Rakomi\Client`. Breaking for `Discovery`: endpoints on another origin and a key set that
+carries private key material are refused.
 
+- `Rakomi\Client` with `discover()`, `buildAuthorizationRequest()` (PKCE S256, state, nonce), `validateCallback()`
+  (constant-time state, RFC 9207 `iss`), `exchangeCode()` (ID token verification with the nonce), `refreshToken()`
+  (rotation required; one immediate retry of a lost answer, then `auth/refresh_outcome_unknown`; a request that was
+  never sent keeps its token), `revokeToken()` (RFC 7009), `buildEndSessionUrl()` and `verifyAccessToken()` (RS256,
+  PS256, ES256; the key's own algorithm; exact `iss`; `aud`; `typ` `at+jwt`).
+- Every failure is a `Rakomi\RakomiException` with a stable `$errorCode`. `DiscoveryException` is one of them: it is still a
+  `\RuntimeException`, and its message, code and previous exception are as before.
+- `Rakomi\Transport` for an HTTP client of your own; the built-in one is `Rakomi\CurlTransport`.
+- Breaking: `Discovery::discover()` refuses a document whose `jwks_uri` or any `*_endpoint` other than
+  `authorization_endpoint` and `end_session_endpoint` is not on the origin (scheme, host, port) the document was read
+  from, so a client secret, a code or a token never goes to another host.
+- Requires `ext-openssl`.
 - Breaking: `Discovery::discover()` refuses the whole key set when any key carries a private or secret member
   (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth` or `k`; RFC 7517 section 4, RFC 7518 sections 6.2.2, 6.3.2 and 6.4), with
   `A key of the key set carries the private member "d".` Before, such a key was returned as it was.

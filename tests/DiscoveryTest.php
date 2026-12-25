@@ -683,13 +683,13 @@ final class DiscoveryTest extends TestCase
      */
     public function testACallerFetcherFailureOnTheJwksUriShowsNoUrl(\Closure $failure, string $message): void
     {
-        $jwksUri = 'https://keys-secret-host.example/jwks.json';
+        $jwksUri = self::ISSUER . '/keys-secret-path/jwks.json';
         $fetcher = static function (string $url) use ($failure, $jwksUri): string {
             if ($url === self::OIDC_URL) {
                 return self::json(self::metadata(['jwks_uri' => $jwksUri]));
             }
             if ($url === $jwksUri) {
-                throw $failure('https://user:pass@keys-secret-host.example/jwks.json');
+                throw $failure(str_replace('://', '://user:pass@', $jwksUri));
             }
             throw new DiscoveryException('Unexpected HTTP status 404.', 404);
         };
@@ -699,7 +699,7 @@ final class DiscoveryTest extends TestCase
         } catch (DiscoveryException $e) {
             self::assertSame(DiscoveryException::class, get_class($e));
             self::assertStringContainsString($message, $e->getMessage());
-            self::assertCarriesNoUrl($e, 'keys-secret-host');
+            self::assertCarriesNoUrl($e, 'keys-secret-path');
         }
     }
 

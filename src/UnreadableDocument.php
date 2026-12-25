@@ -11,8 +11,13 @@ namespace Rakomi;
  */
 final class UnreadableDocument extends \RuntimeException
 {
+    public function __construct(string $message, int $code = 0, public readonly string $errorCode = 'discovery/failed')
+    {
+        parent::__construct($message, $code);
+    }
+
     public function asDiscoveryException(): DiscoveryException
     {
-        return new DiscoveryException($this->getMessage(), $this->getCode());
+        return new DiscoveryException($this->getMessage(), $this->getCode(), errorCode: $this->errorCode);
     }
 }
