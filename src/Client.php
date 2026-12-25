@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Rakomi;
 
+use Psr\SimpleCache\CacheInterface;
+
 /**
  * A client of one Rakomi issuer: the authorization code flow with PKCE, the callback check, the code exchange, refresh
  * with rotation, revocation, RP-initiated logout and access-token verification for an API.
@@ -79,6 +81,7 @@ final class Client
     private ?array $keySet = null;
     /** @var array{message: string, at: array{float, float}}|null */
     private ?array $keySetFailure = null;
+    private readonly ?IssuerCache $cache;
     /** @var array<string, true> The refresh tokens being sent now (their digests). */
     private array $refreshing = [];
 
@@ -95,7 +98,11 @@ final class Client
      * @param (callable(): (int|float))|null $clock The current time in seconds; default the system clock.
      * @param float $clockTolerance Seconds of clock skew accepted on exp, nbf and iat, kept within 0 to 120.
      * @param (callable(string): mixed)|null $logger Receives a warning when a token of a dropped answer could not be
-     *        revoked, or when the keys could not be read again and the ones kept are used. Default error_log().
+     *        revoked, when the keys could not be read again and the ones kept are used, or when the cache failed or held
+     *        an entry that was refused. Default error_log().
+     * @param CacheInterface|null $cache A PSR-16 cache that shares the issuer's metadata and keys between PHP processes;
+     *        default none. Whoever can write to it can replace the keys tokens are verified with. No token or secret is
+     *        stored in it.
      * @throws ConfigurationException before any request
      */
     public function __construct(
@@ -108,6 +115,7 @@ final class Client
         ?callable $clock = null,
         float $clockTolerance = self::DEFAULT_CLOCK_TOLERANCE,
         ?callable $logger = null,
+        ?CacheInterface $cache = null,
     ) {
         try {
             Discovery::discoveryUrls($issuer ?? '');
@@ -140,6 +148,7 @@ final class Client
             ? max(0.0, min((float) self::MAX_CLOCK_TOLERANCE, $clockTolerance))
             : (float) self::DEFAULT_CLOCK_TOLERANCE;
         $this->logger = $logger === null ? static fn (string $message): bool => error_log($message) : $logger(...);
+        $this->cache = $cache === null ? null : new IssuerCache($cache, $this->issuer, $this->clock, $this->warn(...));
     }
 
     /** @return array<string, mixed> */
@@ -150,7 +159,7 @@ final class Client
 
     /**
      * The issuer's metadata (RFC 8414, then OpenID Connect discovery) with its key set under `jwks`, kept by this
-     * client for 300 seconds. After a failed read the issuer is asked again 5 seconds later at the earliest.
+     * client, and by the cache when there is one, for 300 seconds. After a failed read the issuer is asked again 5 seconds later at the earliest.
      *
      * @return array<string, mixed>
      * @throws DiscoveryException
@@ -160,18 +169,26 @@ final class Client
         if ($this->discovery !== null && $this->age($this->discovery['at']) < self::DISCOVERY_TTL) {
             return $this->discovery['config'];
         }
+        $cached = $this->cache?->metadata();
+        if ($cached !== null && $this->age($cached['at']) < self::DISCOVERY_TTL) {
+            $this->discoveryFailure = null;
+            $this->discovery = $cached;
+            return $cached['config'];
+        }
         if ($this->discoveryFailure !== null && $this->age($this->discoveryFailure['at']) < self::FAILURE_PAUSE) {
             $e = $this->discoveryFailure['error'];
             throw new DiscoveryException($e->getMessage(), $e->getCode(), errorCode: $e->errorCode);
         }
         try {
-            [$config, $maxAge] = Discovery::read($this->issuer, $this->transport, $this->timeout);
+            [$config, $maxAge, $source] = Discovery::read($this->issuer, $this->transport, $this->timeout);
         } catch (DiscoveryException $e) {
             $this->discoveryFailure = ['error' => $e, 'at' => $this->moment()];
             throw $e;
         }
         $this->discoveryFailure = null;
         $this->discovery = ['config' => $config, 'maxAge' => $maxAge, 'at' => $this->moment()];
+        $this->cache?->keepMetadata($source, $maxAge, self::DISCOVERY_TTL);
+        $this->cache?->keepKeySet($source['jwks'], $maxAge, $config['jwks_uri'], self::keysMaxAge($maxAge));
         return $config;
     }
 
@@ -795,8 +812,8 @@ final class Client
 
     /**
      * The usable key with this kid and the revocation epoch of its set. For an unknown kid the key set is read again, at
-     * most once per 30 seconds; while the last read is a failed one, the kid may be a new key's, and that failure is
-     * raised.
+     * most once per 30 seconds, counted over every process that shares the cache; while the last read is a failed one, the
+     * kid may be a new key's, and that failure is raised.
      *
      * @return array{0: array{key: \OpenSSLAsymmetricKey, alg: string, bits: int}, 1: int|null}
      */
@@ -804,6 +821,9 @@ final class Client
     {
         $this->loadKeySet();
         $key = $this->findKey($kid);
+        if ($key === null && $this->adoptCachedKeySet()) {
+            $key = $this->findKey($kid);
+        }
         if ($key === null && !$this->keysReadLately()) {
             $this->readKeySet($this->keySet['uri']);
             $key = $this->findKey($kid);
@@ -811,6 +831,10 @@ final class Client
         if ($key === null) {
             if ($this->keySetFailure !== null) {
                 throw new TokenException($this->keySetFailure['message'], 'jwks/fetch_failed');
+            }
+            $asked = $this->cache?->keysAskedAt();
+            if ($asked !== null && $asked[1] > $this->keySet['at'][1]) {
+                throw new TokenException("Another process is reading the issuer's key set, or could not read it.", 'jwks/fetch_failed');
             }
             throw new TokenException("No usable key of the issuer has the token's kid.", 'jwks/no_matching_key');
         }
@@ -831,6 +855,9 @@ final class Client
     /** Leaves a usable key set in $keySet, or throws. */
     private function loadKeySet(): void
     {
+        if ($this->keySet === null || $this->age($this->keySet['at']) >= min($this->keySet['maxAge'], self::JWKS_REFRESH_AGE)) {
+            $this->adoptCachedKeySet();
+        }
         if ($this->keySet !== null && $this->age($this->keySet['at']) < $this->keySet['maxAge']) {
             if ($this->age($this->keySet['at']) >= self::JWKS_REFRESH_AGE && !$this->keysReadLately()) {
                 try {
@@ -857,6 +884,25 @@ final class Client
         $this->readKeySet($config['jwks_uri']);
     }
 
+    /** Takes the key set of the cache when it is newer than the one kept here and its max-age has not passed. */
+    private function adoptCachedKeySet(): bool
+    {
+        $cached = $this->cache?->keySet();
+        if (
+            $cached === null
+            || ($this->keySet !== null && $cached['at'][1] <= $this->keySet['at'][1])
+            || $this->age($cached['at']) >= self::keysMaxAge($cached['maxAge'])
+        ) {
+            return false;
+        }
+        $failure = $this->keySetFailure;
+        $this->keepKeySet($cached['jwks'], $cached['maxAge'], $cached['uri'], $cached['at']);
+        if ($failure !== null && $failure['at'][1] > $cached['at'][1]) {
+            $this->keySetFailure = $failure;
+        }
+        return true;
+    }
+
     private function keysReadLately(): bool
     {
         foreach ([$this->keySet, $this->keySetFailure] as $read) {
@@ -864,19 +910,28 @@ final class Client
                 return true;
             }
         }
-        return false;
+        $asked = $this->cache?->keysAskedAt();
+        return $asked !== null && $this->age($asked) < self::JWKS_REFRESH_INTERVAL;
     }
 
     private function readKeySet(string $uri): void
     {
+        // Before the request, so that other processes do not start the same one.
+        $this->cache?->keepKeysAsked(self::JWKS_REFRESH_INTERVAL);
         try {
-            [$jwks, $maxAge] = Discovery::readKeySet($uri, $this->transport, $this->timeout);
+            [$jwks, $maxAge, $body] = Discovery::readKeySet($uri, $this->transport, $this->timeout);
         } catch (DiscoveryException $e) {
             $failure = self::keysUnavailable($e);
             $this->keySetFailure = ['message' => $failure->getMessage(), 'at' => $this->moment()];
             throw $failure;
         }
         $this->keepKeySet($jwks, $maxAge, $uri, $this->moment());
+        $this->cache?->keepKeySet($body, $maxAge, $uri, self::keysMaxAge($maxAge));
+    }
+
+    private static function keysMaxAge(?int $maxAge): int
+    {
+        return min($maxAge ?? self::JWKS_MAX_AGE, self::JWKS_MAX_AGE);
     }
 
     /**
@@ -889,7 +944,7 @@ final class Client
         $this->keySet = [
             'keys' => $jwks['keys'],
             'epoch' => is_int($epoch) && $epoch > 0 ? $epoch : null,
-            'maxAge' => min($maxAge ?? self::JWKS_MAX_AGE, self::JWKS_MAX_AGE),
+            'maxAge' => self::keysMaxAge($maxAge),
             'uri' => $uri,
             'at' => $at,
         ];

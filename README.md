@@ -34,7 +34,8 @@ $client = new Client(
 | `timeout` | `10` | Seconds one request may take in all, and one read of the metadata document with its key set. A refresh request takes at most 6. |
 | `clock` | system clock | A callable returning the current time in seconds. |
 | `clockTolerance` | `30` | Seconds of clock skew accepted on `exp`, `nbf` and `iat`, kept within 0 to 120. |
-| `logger` | `error_log()` | A callable that receives warnings (see "Dropped answers"). |
+| `logger` | `error_log()` | A callable that receives warnings (see "Dropped answers" and "Share the keys between processes"). |
+| `cache` | none | A PSR-16 cache, see "Share the keys between processes". |
 
 A missing or invalid option throws `ConfigurationException` when the client is
 built, before any request. There is no default issuer: `https://api.rakomi.com` on
@@ -43,7 +44,42 @@ its own is the issuer of the Rakomi platform, not of your tenant.
 A client keeps the issuer's metadata for 5 minutes and its keys for the
 `max-age` the issuer sends (at most 1 hour), in its own memory. Build one client
 and reuse it. Where PHP starts anew for every web request, each request that needs
-the metadata reads it from the issuer again.
+the metadata reads it from the issuer again, unless you pass a cache.
+
+### Share the keys between processes
+
+Pass any PSR-16 cache (`Psr\SimpleCache\CacheInterface`), for example the one of
+Laravel, or Symfony's (`composer require symfony/cache psr/simple-cache`):
+
+```php
+use Symfony\Component\Cache\Adapter\ApcuAdapter;
+use Symfony\Component\Cache\Psr16Cache;
+
+$client = new Client(
+    issuer: $issuer,
+    clientId: $clientId,
+    clientSecret: $clientSecret,
+    cache: new Psr16Cache(new ApcuAdapter()),
+);
+```
+
+**Whoever can write to this cache can replace the keys, and so make your API accept
+tokens of their own.** Use a cache that only your application can write to: not a
+directory other users of the machine can write to, and not a server open to other
+applications.
+
+The cache holds the issuer's metadata, its public keys and the time the keys were last
+asked for. It never holds a token, a code or a secret. The limits stay the same: 5
+minutes for the metadata, the `max-age` of the keys and at most 1 hour. An entry passes
+every check a fetched document passes (issuer, origin of the endpoints, no private key
+members); one that does not, that is damaged or that is dated in the future is not used,
+and the issuer is asked. So it is when the cache fails. The first such case of a client is
+logged.
+
+For a token with an unknown key ID the keys are read again at most once per 30 seconds,
+counted over all processes that share the cache. PSR-16 has no lock, so processes that
+start at the same moment can each send one request. While another process is reading the
+keys, or when its read failed, such a token throws `jwks/fetch_failed`.
 
 ## Sign a user in
 

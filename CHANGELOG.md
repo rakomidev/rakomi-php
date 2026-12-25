@@ -12,6 +12,9 @@ carries private key material are refused.
   PS256, ES256; the key's own algorithm; exact `iss`; `aud`; `typ` `at+jwt`).
 - Every failure is a `Rakomi\RakomiException` with a stable `$errorCode`. `DiscoveryException` is one of them: it is still a
   `\RuntimeException`, and its message, code and previous exception are as before.
+- `cache`, an optional PSR-16 cache (`Psr\SimpleCache\CacheInterface`) that shares the issuer's metadata and keys between PHP
+  processes, off by default. An entry passes the same checks as a fetched document, and a token or a secret is never
+  stored. Whoever can write to the cache can replace the keys: see the README.
 - `Rakomi\Transport` for an HTTP client of your own; the built-in one is `Rakomi\CurlTransport`.
 - Breaking: `Discovery::discover()` refuses a document whose `jwks_uri` or any `*_endpoint` other than
   `authorization_endpoint` and `end_session_endpoint` is not on the origin (scheme, host, port) the document was read
