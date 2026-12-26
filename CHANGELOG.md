@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 The full sign-in flow: `Rakomi\Client`. Breaking for `Discovery`: endpoints on another origin and a key set that
 carries private key material are refused.
